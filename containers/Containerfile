@@ -1,0 +1,46 @@
+# Reproducible Ubuntu 22.04 runtime for classic 32-bit (i386) DAOPHOT II / ALLSTAR.
+# Contains ONLY open-source OS/runtime libraries — NEVER bake proprietary dao2.zip binaries into images.
+# Requires x86_64/amd64 host/build architecture (i386 multiarch).
+#
+# Build examples:
+#   podman build -t photpipe-daophot:22.04 -f containers/Containerfile .
+#   podman build --build-arg WITH_DS9=1 -t photpipe-daophot:22.04 -f containers/Containerfile .
+
+FROM ubuntu:22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG WITH_DS9=0
+
+# Verified SHA-256 checksums from old-releases.ubuntu.com (Ubuntu Hardy universe/g/gcc-3.4)
+ENV GCC34_URL="https://old-releases.ubuntu.com/ubuntu/pool/universe/g/gcc-3.4/gcc-3.4-base_3.4.6-6ubuntu5_i386.deb" \
+    GCC34_SHA256="05576e98305bd7a2af56b855054939fc895ab58d2ea61587126a9e589f563d0a" \
+    LIBG2C_URL="https://old-releases.ubuntu.com/ubuntu/pool/universe/g/gcc-3.4/libg2c0_3.4.6-6ubuntu5_i386.deb" \
+    LIBG2C_SHA256="9b644d483d6f58208eb2e57404e9649a0ddf4fccdde89ea07eff874d3904ddfb"
+
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    if [ "$arch" != "amd64" ]; then \
+      echo "ERROR: photpipe-daophot requires amd64/x86_64 for i386 multiarch (got $arch)." >&2; \
+      exit 1; \
+    fi; \
+    dpkg --add-architecture i386; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      libc6:i386 \
+      libncurses5:i386 \
+      unzip \
+      ca-certificates \
+      curl; \
+    if [ "$WITH_DS9" = "1" ]; then \
+      apt-get install -y --no-install-recommends saods9; \
+    fi; \
+    mkdir -p /tmp/legacy_debs; \
+    curl -fsSL "$GCC34_URL" -o /tmp/legacy_debs/gcc-3.4-base.deb; \
+    curl -fsSL "$LIBG2C_URL" -o /tmp/legacy_debs/libg2c0.deb; \
+    echo "${GCC34_SHA256}  /tmp/legacy_debs/gcc-3.4-base.deb" | sha256sum -c -; \
+    echo "${LIBG2C_SHA256}  /tmp/legacy_debs/libg2c0.deb" | sha256sum -c -; \
+    dpkg -i /tmp/legacy_debs/gcc-3.4-base.deb /tmp/legacy_debs/libg2c0.deb; \
+    rm -rf /tmp/legacy_debs /var/lib/apt/lists/*
+
+LABEL org.opencontainers.image.title="photpipe-daophot" \
+      org.opencontainers.image.description="Ubuntu 22.04 i386 + libg2c0 runtime for user-supplied DAOPHOT II binaries"

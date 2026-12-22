@@ -1,0 +1,57 @@
+name: "dot_imager_4k"
+telescope: "3.6m DOT"
+instrument: "4K×4K CCD Imager"
+detector:
+  naxis1: 4096                           # STA4150 4K×4K CCD, 15 um pixels (Pandey+2018)
+  naxis2: 4096
+  pixel_scale_arcsec: 0.095              # Unbinned 1x1 scale (~0.10"/px; Pandey+2018)
+  fov_arcmin: [6.5, 6.5]                 # Axial port FOV (Pandey+2018)
+  saturation_adu: 65000                  # 16-bit ADC limit
+header_map:
+  gain: ["GAIN", "EGAIN", "CCDGAIN"]
+  rdnoise: ["RDNOISE", "READNOI", "READNOISE", "RON"]
+  exptime: ["EXPTIME", "EXPOSURE"]
+  filter: ["FILTER", "FILTER1", "FILTNAME"]
+  date_obs: ["DATE-OBS", "DATE"]
+  ra: ["RA", "OBJRA", "TELRA"]
+  dec: ["DEC", "OBJDEC", "TELDEC"]
+  saturate: ["SATURATE"]
+  imagetyp: ["IMAGETYP", "OBSTYPE", "FRAME"]
+  object: ["OBJECT", "OBJNAME"]
+filter_aliases:
+  "SDSS-u": "u"
+  "SDSS-g": "g"
+  "SDSS-r": "r"
+  "SDSS-i": "i"
+  "SDSS-z": "z"
+  "Bessell-B": "B"
+  "Bessell-V": "V"
+  "Bessell-R": "R"
+  "Bessell-I": "I"
+  "u'": "u"
+  "g'": "g"
+  "r'": "r"
+  "i'": "i"
+  "z'": "z"
+default_mode: "2x2_1mhz"
+modes:
+  "1x1_1mhz":
+    binning: 1
+    gain: 2.0                            # e-/ADU (selectable: 1, 2, 3, 5, 10)
+    rdnoise: 8.0                         # e-     (1 MHz: 7-9 e-; ARIES docs)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}
+  "1x1_100khz":
+    binning: 1
+    gain: 2.0                            # e-/ADU
+    rdnoise: 2.5                         # e-     (100 kHz: 2-3 e-; ARIES docs)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}
+  "2x2_1mhz":
+    binning: 2
+    gain: 5.0                            # e-/ADU (Pandey+2018)
+    rdnoise: 10.0                        # e-     (Pandey+2018)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}
+  "2x2_500khz":
+    binning: 2
+    gain: 2.0                            # e-/ADU
+    rdnoise: 4.5                         # e-     (500 kHz: 4-6 e-; ARIES docs)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}

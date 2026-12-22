@@ -1,0 +1,35 @@
+name: autophot
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  # Astromatic C binaries & FFTW (rootless via conda-forge across all Linux distros)
+  - astromatic-source-extractor>=2.28
+  - astromatic-scamp>=2.10
+  - astromatic-swarp>=2.41
+  - fftw>=3.3
+  - pyfftw>=0.12
+  - numba>=0.59
+  - llvmlite>=0.42
+  # Base scientific stack aligned with autophot==1.5.14 constraints
+  - numpy>=2.0,<3
+  - scipy>=1.17,<2
+  - astropy>=7.0,<9
+  - photutils>=3.1,<4
+  - astroquery>=0.4.11
+  - astroalign>=2.6.2,<3
+  - astroscrappy==1.2.0
+  - ccdproc>=2.5.1
+  - matplotlib>=3.10
+  - pandas>=3.0,<4
+  - scikit-image>=0.24,<0.27
+  - scikit-learn>=1.9,<2
+  - sep>=1.0,<3
+  - pyyaml>=6.0
+  - requests>=2.34
+  - tqdm>=4.68
+  - pip:
+      - autophot==1.5.14
+      - sfft==1.7.3
+      - sip_tpv==1.1

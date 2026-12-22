@@ -1,0 +1,36 @@
+# Machine-local configuration (keep credentials and host paths out of git)
+config/site.yaml
+
+# Python / Packaging / Tests
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Pipeline run outputs, scratch files & PyRAF/IRAF cache
+runs/
+logfile
+*.sqlite3
+pyraf/
+uparm/
+login.cl
+*.log
+*_REDUCED/
+detection_audit/
+
+# Downloaded star catalogs & astrometry indices
+astrometry_data/
+astrometry_indices/
+*.1476
+*.290
+
+# Scratch / OS / Editor
+.DS_Store
+*.swp
+*~
+.ipynb_checkpoints/

@@ -1,0 +1,26 @@
+name: astro_photometry
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  # Core scientific & astronomy stack (Stages 2 & 4 + shared helpers)
+  - numpy>=2.0,<3
+  - scipy>=1.14
+  - astropy>=7.0,<8
+  - matplotlib>=3.9
+  - photutils>=2.0,<4
+  - astroquery>=0.4.11
+  - astroalign>=2.6
+  - astroscrappy>=1.2.0
+  - ccdproc>=2.4
+  # CLI & GUI (tk enables stdlib tkinter pre-flight GUI without system python3-tk)
+  - pyyaml>=6.0
+  - typer>=0.12
+  - rich>=13.7
+  - questionary>=2.0
+  - tk
+  # Local plate solver (Astrometry.net solve-field)
+  - astrometry>=0.97
+  - pip:
+      - --no-deps -e ..

@@ -1,0 +1,224 @@
+"""Unit tests for photpipe.astrometry (M3).
+
+Uses unittest so it runs directly inside `astro_photometry`.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from astropy.io import fits
+from astropy.wcs import WCS
+
+from photpipe import astrometry as astro_mod
+from photpipe import config as cfg_mod
+
+
+def _make_tan_wcs_header(shape=(494, 494), ra=248.74775, dec=26.58261, scale_arcsec=0.64, with_sip=False):
+    ny, nx = shape
+    w = WCS(naxis=2)
+    w.wcs.crpix = [nx / 2.0, ny / 2.0]
+    w.wcs.crval = [ra, dec]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    deg_per_px = scale_arcsec / 3600.0
+    w.wcs.cd = np.array([[-deg_per_px, 0.0], [0.0, deg_per_px]])
+    hdr = w.to_header()
+    if with_sip:
+        hdr["CTYPE1"] = "RA---TAN-SIP"
+        hdr["CTYPE2"] = "DEC--TAN-SIP"
+        hdr["A_ORDER"] = 2
+        hdr["B_ORDER"] = 2
+        hdr["A_0_2"] = 1.0e-7
+        hdr["B_2_0"] = -1.0e-7
+    return hdr
+
+
+def _write_fits(path: Path, shape=(494, 494), header=None):
+    data = np.zeros(shape, dtype=np.float32)
+    hdr = header.copy() if header is not None else fits.Header()
+    fits.PrimaryHDU(data=data, header=hdr).writeto(path, overwrite=True)
+
+
+class TestAstrometry(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.inst = cfg_mod.load_instrument_preset("dfot_512")  # 0.64"/px
+        self.site = cfg_mod.load_site_config(cfg_mod.CONFIG_DIR / "site.example.yaml")
+        self.run_cfg = cfg_mod.default_run_config("grb")
+        self.run_cfg["target"]["ra"] = "16:34:59.46"
+        self.run_cfg["target"]["dec"] = "+26:34:57.4"
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_no_cli_deps_imported(self):
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys, photpipe.astrometry; assert not any(m in sys.modules for m in ('typer','rich','questionary'))"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_solver_queue_resolution(self):
+        self.assertEqual(
+            astro_mod.build_solver_queue("auto", ["astap", "astrometry_local", "ref_image"], strict=False),
+            ["astap", "astrometry_local", "ref_image"],
+        )
+        self.assertEqual(
+            astro_mod.build_solver_queue("astrometry_local", ["astap", "astrometry_local", "ref_image"], strict=False),
+            ["astrometry_local", "astap", "ref_image"],
+        )
+        self.assertEqual(
+            astro_mod.build_solver_queue("astap", ["astap", "astrometry_local"], strict=True),
+            ["astap"],
+        )
+        with self.assertRaises(ValueError):
+            astro_mod.build_solver_queue("nonexistent")
+
+    def test_astap_and_solve_field_command_construction(self):
+        # Trimmed 494x494 frame at 0.64"/px -> vertical FOV = 494*0.64/3600 = 0.08782 deg
+        scale, fov = astro_mod.compute_scale_and_fov((494, 494), self.inst)
+        self.assertAlmostEqual(scale, 0.64, places=4)
+        self.assertAlmostEqual(fov, 494 * 0.64 / 3600.0, places=6)
+
+        ra, dec, src = astro_mod.parse_seed_coords(self.run_cfg, self.inst)
+        self.assertEqual(src, "target_config")
+        self.assertAlmostEqual(ra, 248.74775, places=3)
+        self.assertAlmostEqual(dec, 26.58261, places=3)
+
+        astap_cmd = astro_mod.build_astap_command(
+            "/opt/astap/astap", "/tmp/w.fits", "/opt/astap", fov, search_radius_deg=2.0, ra_deg=ra, dec_deg=dec
+        )
+        self.assertIn("-fov", astap_cmd)
+        self.assertEqual(astap_cmd[astap_cmd.index("-fov") + 1], f"{fov:.4f}")
+        self.assertIn("-ra", astap_cmd)
+        self.assertIn("-spd", astap_cmd)
+        self.assertAlmostEqual(float(astap_cmd[astap_cmd.index("-ra") + 1]), ra / 15.0, places=4)
+        self.assertAlmostEqual(float(astap_cmd[astap_cmd.index("-spd") + 1]), 90.0 + dec, places=4)
+        self.assertIn("-update", astap_cmd)
+
+        sf_cmd = astro_mod.build_solve_field_command(
+            "solve-field", "/tmp/in.fits", "/tmp/out.fits", "/tmp/d", "/tmp/astrometry.cfg",
+            scale_arcsec=0.64, scale_tolerance=0.15, ra_deg=ra, dec_deg=dec, search_radius_deg=2.0, timeout_sec=120
+        )
+        self.assertIn("--backend-config", sf_cmd)
+        self.assertIn("--new-fits", sf_cmd)
+        self.assertEqual(sf_cmd[sf_cmd.index("--new-fits") + 1], "/tmp/out.fits")
+        self.assertIn("--scale-units", sf_cmd)
+        self.assertIn("--cpulimit", sf_cmd)
+
+    def test_solve_field_writes_autoindex_in_astrometry_cfg(self):
+        in_fits = self.tmp / "stack.fits"
+        _write_fits(in_fits, (494, 494), fits.Header({"GAIN": 4.5}))
+        idx_dir = self.tmp / "indices"
+        idx_dir.mkdir()
+        site = dict(self.site)
+        site["astrometry"] = dict(self.site["astrometry"], solve_field_bin="/bin/true", astrometry_index_dir=str(idx_dir))
+        tmp_dir = self.tmp / "sf_tmp"
+        tmp_dir.mkdir()
+
+        def fake_run(cmd, **kwargs):
+            cfg_txt = (tmp_dir / "astrometry.cfg").read_text(encoding="utf-8")
+            self.assertIn("autoindex", cfg_txt)
+            self.assertIn(f"add_path {idx_dir.resolve()}", cfg_txt)
+            return mock.Mock(returncode=1, stdout="", stderr="mock_stop")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                astro_mod._solve_astrometry_local(in_fits, tmp_dir, site, 0.64, 0.15, 2.0, 248.7, 26.5, 60)
+
+    def test_ref_image_wcs_copy_preserves_headers_and_rejects_shape_mismatch(self):
+        in_hdr = fits.Header({"GAIN": 4.5, "RDNOISE": 3.4641, "NCOMBINE": 3, "COMBINE": "average", "FILTER": "r", "EXPTIME": 60.0})
+        in_fits = self.tmp / "stack.fits"
+        _write_fits(in_fits, (494, 494), in_hdr)
+
+        ref_hdr = _make_tan_wcs_header((494, 494), scale_arcsec=0.64, with_sip=True)
+        ref_fits = self.tmp / "ref.fits"
+        _write_fits(ref_fits, (494, 494), ref_hdr)
+
+        out_fits = self.tmp / "04_astrometry" / "out_wcs.fits"
+        self.run_cfg["plate_solve"]["solver"] = "ref_image"
+        self.run_cfg["plate_solve"]["strict"] = True
+        self.run_cfg["plate_solve"]["astrometry_ref_image"] = str(ref_fits)
+
+        res = astro_mod.plate_solve_image(in_fits, out_fits, self.run_cfg, self.site, self.inst)
+        self.assertTrue(res["solved"])
+        self.assertEqual(res["solver"], "ref_image")
+        self.assertTrue(res["verification"]["target_in_bounds"])
+
+        with fits.open(out_fits) as h:
+            hdr = h[0].header
+            self.assertAlmostEqual(hdr["GAIN"], 4.5, places=3)
+            self.assertEqual(hdr["NCOMBINE"], 3)
+            self.assertEqual(hdr["FILTER"], "r")
+            self.assertEqual(hdr["WCS_SOLV"], "REF_IMAGE")
+            self.assertEqual(hdr["A_ORDER"], 2)  # SIP preserved
+
+        # Shape mismatch must fail
+        bad_ref = self.tmp / "ref_wrong_shape.fits"
+        _write_fits(bad_ref, (512, 512), _make_tan_wcs_header((512, 512), scale_arcsec=0.64))
+        self.run_cfg["plate_solve"]["astrometry_ref_image"] = str(bad_ref)
+        with self.assertRaises(RuntimeError) as ctx:
+            astro_mod.plate_solve_image(in_fits, self.tmp / "out2.fits", self.run_cfg, self.site, self.inst)
+        self.assertIn("shape mismatch", str(ctx.exception))
+
+    def test_fallback_on_primary_failure_and_strict_hard_failure(self):
+        in_fits = self.tmp / "stack.fits"
+        _write_fits(in_fits, (494, 494), fits.Header({"GAIN": 4.5}))
+        ref_fits = self.tmp / "ref.fits"
+        _write_fits(ref_fits, (494, 494), _make_tan_wcs_header((494, 494), scale_arcsec=0.64))
+
+        self.run_cfg["plate_solve"]["solver"] = "astap"
+        self.run_cfg["plate_solve"]["fallback_order"] = ["astap", "ref_image"]
+        self.run_cfg["plate_solve"]["astrometry_ref_image"] = str(ref_fits)
+
+        with mock.patch.object(astro_mod, "_solve_astap", side_effect=RuntimeError("astap boom")):
+            # Non-strict falls back to ref_image
+            self.run_cfg["plate_solve"]["strict"] = False
+            res = astro_mod.plate_solve_image(in_fits, self.tmp / "fb_out.fits", self.run_cfg, self.site, self.inst)
+            self.assertEqual(res["solver"], "ref_image")
+            self.assertEqual(res["attempts"][0]["status"], "failed")
+            self.assertEqual(res["attempts"][1]["status"], "ok")
+
+            # Strict fails immediately without calling ref_image
+            self.run_cfg["plate_solve"]["strict"] = True
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod.plate_solve_image(in_fits, self.tmp / "strict_out.fits", self.run_cfg, self.site, self.inst)
+            self.assertIn("astap boom", str(ctx.exception))
+
+    def test_wcs_verification_gate_and_skip_existing(self):
+        # Missing WCS rejected
+        v_none = astro_mod.verify_wcs(fits.Header(), (494, 494), expected_scale_arcsec=0.64)
+        self.assertFalse(v_none["valid"])
+        self.assertEqual(v_none["reason"], "no_celestial_wcs")
+
+        # Bad pixel scale (>2x off) rejected
+        bad_scale_hdr = _make_tan_wcs_header((494, 494), scale_arcsec=5.0)
+        v_bad = astro_mod.verify_wcs(bad_scale_hdr, (494, 494), expected_scale_arcsec=0.64)
+        self.assertFalse(v_bad["valid"])
+        self.assertIn("scale_out_of_bounds", v_bad["reason"])
+
+        # Already-solved FITS skipped unless force=True
+        solved_in = self.tmp / "already_wcs.fits"
+        _write_fits(solved_in, (494, 494), _make_tan_wcs_header((494, 494), scale_arcsec=0.64))
+        self.run_cfg["plate_solve"]["solver"] = "astap"
+        self.run_cfg["plate_solve"]["strict"] = True
+
+        with mock.patch.object(astro_mod, "_solve_astap", side_effect=AssertionError("should not run")):
+            res_skip = astro_mod.plate_solve_image(solved_in, self.tmp / "skip_out.fits", self.run_cfg, self.site, self.inst, force=False)
+            self.assertEqual(res_skip["solver"], "existing")
+
+        with mock.patch.object(astro_mod, "_solve_astap", side_effect=RuntimeError("forced_called")):
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod.plate_solve_image(solved_in, self.tmp / "force_out.fits", self.run_cfg, self.site, self.inst, force=True)
+            self.assertIn("forced_called", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

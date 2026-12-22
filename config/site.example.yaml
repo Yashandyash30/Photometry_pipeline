@@ -1,0 +1,41 @@
+# Machine-local configuration template for photpipe.
+#
+# Config resolution precedence:
+#   1. --site <path> CLI flag
+#   2. $PHOTPIPE_SITE_CONFIG
+#   3. ${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml   (recommended)
+#   4. <repo>/config/site.yaml                              (legacy repo-local, gitignored)
+#   5. Built-in defaults + PATH/XDG auto-discovery
+#
+# Env-var overrides also supported:
+#   PHOTPIPE_ASTRO_PYTHON, PHOTPIPE_AUTOPHOT_PYTHON, PHOTPIPE_PYRAF_PYTHON,
+#   PHOTPIPE_ASTAP_BIN, PHOTPIPE_ASTAP_DB_DIR, PHOTPIPE_SOLVE_FIELD_BIN,
+#   PHOTPIPE_ASTROMETRY_INDEX_DIR, ASTROMETRY_API_KEY,
+#   PHOTPIPE_DAOPHOT_BACKEND, PHOTPIPE_DAOPHOT_CONTAINER, PHOTPIPE_DAOPHOT_SIF,
+#   PHOTPIPE_DAOPHOT_BIN_DIR, PHOTPIPE_DAOPHOT_BIN, PHOTPIPE_ALLSTAR_BIN,
+#   PHOTPIPE_OPT_TEMPLATE_DIR
+
+envs:
+  conda_exe: "conda"                     # "micromamba", "mamba", or "conda"
+  astro_env: "astro_photometry"          # Core + Pre-photometry (Stages 2 & 4)
+  autophot_env: "autophot"               # Optional Stage 5b (AutoPhOT)
+  pyraf_env: "pyraf"                     # Optional/Deferred Stages 1 & 3 (IRAF/PyRAF)
+  astro_python: null                     # Optional direct path (falls back to active sys.executable)
+  autophot_python: null                  # Optional direct path: /path/to/envs/autophot/bin/python
+  pyraf_python: null                     # Optional direct path: /path/to/envs/pyraf/bin/python
+
+astrometry:
+  astap_bin: null                        # null = auto-discover astap_cli -> astap on PATH / ~/.local/bin / /opt/astap
+  astap_db_dir: null                     # null = auto-discover ~/.local/share/photpipe/astap -> /opt/astap
+  solve_field_bin: "solve-field"         # Local Astrometry.net solve-field binary (or full path)
+  astrometry_index_dir: null             # null = auto-discover ~/.local/share/photpipe/astrometry_indices -> /usr/share/astrometry
+  astrometry_net_api_key: null           # Optional; falls back to env var ASTROMETRY_API_KEY
+
+daophot:
+  backend: "auto"                        # auto | distrobox | apptainer | native | custom
+  container_name: "photpipe-daophot"     # Distrobox container name (e.g. photpipe-daophot or existing astro-box)
+  sif_path: null                         # Apptainer .sif path for HPC (e.g. ~/.local/share/photpipe/photpipe-daophot.sif)
+  bin_dir: null                          # Directory holding daophot/allstar (default: ~/.local/share/photpipe/daophot)
+  daophot_bin: "daophot"                 # Binary name, path, or custom wrapper command
+  allstar_bin: "allstar"                 # Binary name, path, or custom wrapper command
+  opt_template_dir: "templates/opt"

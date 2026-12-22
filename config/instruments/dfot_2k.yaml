@@ -1,0 +1,47 @@
+name: "dfot_2k"
+telescope: "1.3m DFOT"
+instrument: "2K×2K CCD"
+detector:
+  naxis1: 2048                           # Andor DV436 2K×2K CCD, 13.5 um pixels (Sagar+2012)
+  naxis2: 2048
+  pixel_scale_arcsec: 0.535              # Unbinned 1x1 scale (~0.54"/px; Sagar+2012)
+  fov_arcmin: [18.3, 18.3]               # ~18'x18' FOV (Sagar+2012)
+  saturation_adu: 65000                  # 16-bit unsigned ADC (max 65535)
+header_map:
+  gain: ["GAIN", "EGAIN", "CCDGAIN"]
+  rdnoise: ["RDNOISE", "READNOI", "READNOISE", "RON"]
+  exptime: ["EXPTIME", "EXPOSURE"]
+  filter: ["FILTER", "FILTER1", "FILTNAME"]
+  date_obs: ["DATE-OBS", "DATE"]
+  ra: ["RA", "OBJRA", "TELRA"]
+  dec: ["DEC", "OBJDEC", "TELDEC"]
+  saturate: ["SATURATE"]
+  imagetyp: ["IMAGETYP", "OBSTYPE"]      # Note: Andor DV436 uses FRAME as a timestamp
+  object: ["OBJECT", "OBJNAME"]
+filter_aliases:
+  "Bessell-B": "B"
+  "Bessell-V": "V"
+  "Bessell-R": "R"
+  "Bessell-I": "I"
+  "SDSS-u": "u"
+  "SDSS-g": "g"
+  "SDSS-r": "r"
+  "SDSS-i": "i"
+  "SDSS-z": "z"
+default_mode: "1x1_1mhz"
+modes:
+  "1x1_1mhz":
+    binning: 1
+    gain: 2.0                            # e-/ADU (Sagar+2012; verified on DFOT data)
+    rdnoise: 7.0                         # e-     (Sagar+2012; verified on DFOT data)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}
+  "1x1_500khz":
+    binning: 1
+    gain: 2.0                            # e-/ADU (Sagar+2012)
+    rdnoise: 6.5                         # e-     (Sagar+2012)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}
+  "2x2_1mhz":
+    binning: 2
+    gain: 2.0                            # e-/ADU (Sagar+2012)
+    rdnoise: 7.0                         # e-     (Sagar+2012)
+    trim: {bottom: 0, left: 0, top: 0, right: 0}

@@ -1,0 +1,37 @@
+name: "dfot_512"
+telescope: "1.3m DFOT"
+instrument: "512×512 CCD"
+detector:
+  naxis1: 512                            # TODO: verify from observatory docs
+  naxis2: 512                            # TODO: verify from observatory docs
+  pixel_scale_arcsec: 0.64               # Unbinned 1x1 scale # TODO: verify from observatory docs
+  fov_arcmin: [5.4, 5.4]                 # TODO: verify from observatory docs
+  saturation_adu: 65000                  # TODO: verify from observatory docs
+header_map:
+  gain: ["GAIN", "EGAIN", "CCDGAIN"]
+  rdnoise: ["RDNOISE", "READNOI", "READNOISE", "RON"]
+  exptime: ["EXPTIME", "EXPOSURE"]
+  filter: ["FILTER", "FILTER1", "FILTNAME"]
+  date_obs: ["DATE-OBS", "DATE"]
+  ra: ["RA", "OBJRA", "TELRA"]
+  dec: ["DEC", "OBJDEC", "TELDEC"]
+  saturate: ["SATURATE"]
+  imagetyp: ["IMAGETYP", "OBSTYPE", "FRAME"]
+  object: ["OBJECT", "OBJNAME"]
+filter_aliases:
+  "Bessell-B": "B"
+  "Bessell-V": "V"
+  "Bessell-R": "R"
+  "Bessell-I": "I"
+  "SDSS-u": "u"
+  "SDSS-g": "g"
+  "SDSS-r": "r"
+  "SDSS-i": "i"
+  "SDSS-z": "z"
+default_mode: "1x1_default"
+modes:
+  "1x1_default":
+    binning: 1
+    gain: 1.5                            # e-/ADU # TODO: verify from observatory docs
+    rdnoise: 6.0                         # e-     # TODO: verify from observatory docs
+    trim: {bottom: 0, left: 0, top: 0, right: 0}

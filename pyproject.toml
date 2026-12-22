@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photpipe"
+version = "0.1.0"
+description = "Unified CCD photometry pipeline (Pre-photometry, Plate Solving, AutoPhOT, DAOPHOT II/ALLSTAR)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "questionary>=2.0",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "astropy>=6.0",
+    "matplotlib>=3.8",
+    "photutils>=1.13",
+    "astroquery>=0.4.7",
+    "astroscrappy>=1.2.0",
+    "astroalign>=2.5",
+]
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.7",
+]
+dev = [
+    "pytest>=8.0",
+    "jupytext>=1.16",
+]
+
+[project.scripts]
+photpipe = "photpipe.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["photpipe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

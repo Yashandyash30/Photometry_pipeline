@@ -1,0 +1,181 @@
+"""Unit tests for photpipe.runtime and scripts/download_catalogs.py (Phase 1A).
+
+All tests are mocked/hermetic and do not depend on /home/void or live binaries.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+from photpipe import runtime as rt
+
+
+def _make_exe(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+class TestRuntimeResolver(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_no_cli_or_scientific_deps_imported(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, photpipe.runtime; "
+                "assert not any(m in sys.modules for m in ('typer','rich','questionary','astropy','numpy','scipy'))",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_machine_config_precedence_and_env_overrides(self):
+        xdg_dir = self.root / "xdg_cfg"
+        xdg_file = xdg_dir / "photpipe" / "machine.yaml"
+        xdg_file.parent.mkdir(parents=True, exist_ok=True)
+        xdg_file.write_text(yaml.safe_dump({"envs": {"astro_env": "from_xdg"}}), encoding="utf-8")
+
+        env_file = self.root / "env_site.yaml"
+        env_file.write_text(yaml.safe_dump({"envs": {"astro_env": "from_env_cfg"}}), encoding="utf-8")
+
+        explicit_file = self.root / "explicit_site.yaml"
+        explicit_file.write_text(yaml.safe_dump({"envs": {"astro_env": "from_explicit"}}), encoding="utf-8")
+
+        repo_cfg_dir = self.root / "repo_cfg"
+        repo_cfg_dir.mkdir()
+        (repo_cfg_dir / "site.yaml").write_text(yaml.safe_dump({"envs": {"astro_env": "from_repo_site"}}), encoding="utf-8")
+
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("PHOTPIPE_")}
+        base_env["XDG_CONFIG_HOME"] = str(xdg_dir)
+
+        with mock.patch.object(rt, "CONFIG_DIR", repo_cfg_dir):
+            # 1. Explicit --site wins over everything
+            with mock.patch.dict(os.environ, {**base_env, "PHOTPIPE_SITE_CONFIG": str(env_file)}, clear=True):
+                cfg = rt.load_machine_config(site_path=explicit_file)
+                self.assertEqual(cfg["envs"]["astro_env"], "from_explicit")
+                self.assertEqual(cfg["_config_source"], "explicit")
+
+            # 2. $PHOTPIPE_SITE_CONFIG wins over XDG and repo site.yaml
+            with mock.patch.dict(os.environ, {**base_env, "PHOTPIPE_SITE_CONFIG": str(env_file)}, clear=True):
+                cfg = rt.load_machine_config()
+                self.assertEqual(cfg["envs"]["astro_env"], "from_env_cfg")
+                self.assertEqual(cfg["_config_source"], "env")
+
+            # 3. XDG machine.yaml wins over repo site.yaml
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                cfg = rt.load_machine_config()
+                self.assertEqual(cfg["envs"]["astro_env"], "from_xdg")
+                self.assertEqual(cfg["_config_source"], "xdg")
+
+            # 4. Repo site.yaml used when XDG missing
+            xdg_file.unlink()
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                cfg = rt.load_machine_config()
+                self.assertEqual(cfg["envs"]["astro_env"], "from_repo_site")
+                self.assertEqual(cfg["_config_source"], "repo_site")
+
+            # 5. PHOTPIPE_* env vars override loaded YAML values
+            with mock.patch.dict(
+                os.environ,
+                {**base_env, "PHOTPIPE_ASTAP_BIN": "/custom/astap_cli", "PHOTPIPE_AUTOPHOT_PYTHON": "/custom/ap/python"},
+                clear=True,
+            ):
+                cfg = rt.load_machine_config()
+                self.assertEqual(cfg["astrometry"]["astap_bin"], "/custom/astap_cli")
+                self.assertEqual(cfg["envs"]["autophot_python"], "/custom/ap/python")
+
+    def test_binary_aliases_prefer_astap_cli_and_wrapper_shlex(self):
+        bin_dir = self.root / "bin"
+        cli_bin = _make_exe(bin_dir / "astap_cli")
+        gui_bin = _make_exe(bin_dir / "astap")
+        sex_bin = _make_exe(bin_dir / "sex")
+
+        # astap_cli preferred over astap when both exist
+        found_astap = rt.resolve_binary(rt.ASTAP_BIN_ALIASES, extra_dirs=(bin_dir,))
+        self.assertEqual(found_astap, cli_bin)
+
+        # Falls back to astap if astap_cli removed
+        cli_bin.unlink()
+        found_astap2 = rt.resolve_binary(rt.ASTAP_BIN_ALIASES, extra_dirs=(bin_dir,))
+        self.assertEqual(found_astap2, gui_bin)
+
+        # SExtractor alias resolution finds `sex`
+        with mock.patch("shutil.which", return_value=None):
+            found_sex = rt.resolve_binary(rt.SEXTRACTOR_BIN_ALIASES, extra_dirs=(bin_dir,))
+            self.assertEqual(found_sex, sex_bin)
+
+        # Multi-word wrapper command (e.g. distrobox/apptainer) parsed via shlex.split
+        fake_wrapper = _make_exe(bin_dir / "distrobox")
+        cmd = rt.resolve_command("daophot", configured=f"{fake_wrapper} enter astro-box -- bash -c '~/dao2/daophot'")
+        self.assertEqual(cmd, [str(fake_wrapper), "enter", "astro-box", "--", "bash", "-c", "~/dao2/daophot"])
+
+    def test_astap_db_globbing_d80_d50_d20(self):
+        for db_name, files, expected_tag in (
+            ("d80_dir", ["d80_0101.1476", "d80_0102.1476"], "D80"),
+            ("d50_dir", ["d50_0001.290", "d50_0002.290", "d50_0003.290"], "D50"),
+            ("d20_dir", ["d20_0001.1476"], "D20"),
+        ):
+            d = self.root / db_name
+            d.mkdir()
+            for f in files:
+                (d / f).write_bytes(b"star")
+            cnt, tags = rt.count_astap_db_files(d)
+            self.assertEqual(cnt, len(files))
+            self.assertEqual(tags, [expected_tag])
+
+    def test_build_solve_field_env_sets_path_and_pythonpath(self):
+        fake_env = self.root / "fake_conda"
+        sf_bin = _make_exe(fake_env / "bin" / "solve-field")
+        site_pkgs = fake_env / "lib" / "python3.11" / "site-packages"
+        site_pkgs.mkdir(parents=True)
+
+        env = rt.build_solve_field_env(sf_bin, base_env={"PATH": "/usr/bin"})
+        self.assertTrue(env["PATH"].startswith(str(fake_env / "bin")))
+        self.assertIn(str(site_pkgs), env["PYTHONPATH"].split(os.pathsep))
+
+    def test_env_yaml_specs_valid(self):
+        repo = rt.REPO_ROOT
+        for rel in ("envs/environment.yml", "envs/environment-autophot.yml"):
+            p = repo / rel
+            self.assertTrue(p.is_file(), f"Missing {rel}")
+            data = yaml.safe_load(p.read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict)
+            self.assertIn("dependencies", data)
+            self.assertIn("conda-forge", data.get("channels", []))
+
+    def test_download_catalogs_dry_run_fov_selection(self):
+        script = rt.REPO_ROOT / "scripts" / "download_catalogs.py"
+        self.assertTrue(script.is_file())
+        proc = subprocess.run(
+            [sys.executable, str(script), "--fov-arcmin", "6.5", "--astap-db", "d80", "--data-dir", str(self.root / "data"), "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ASTAP D80", proc.stdout)
+        self.assertIn("4203", proc.stdout)
+        self.assertIn("4204", proc.stdout)
+        # Dry run must not create downloaded files
+        self.assertFalse((self.root / "data").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
