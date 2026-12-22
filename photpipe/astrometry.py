@@ -340,7 +340,7 @@ def build_solve_field_command(
     downsample: int | None = None,
     tweak_order: int | None = None,
     max_objs: int | None = 200,
-    depth: str | None = "10,20,30,40,50",
+    depth: str | None = "10,20,30,40,60,80",
 ) -> list[str]:
     """Build local Astrometry.net `solve-field` command list."""
     cmd = [
@@ -383,7 +383,7 @@ def _solve_astrometry_local(
     downsample: int | None = None,
     tweak_order: int | None = None,
     max_objs: int | None = 200,
-    depth: str | None = "10,20,30,40,50",
+    depth: str | None = "10,20,30,40,60,80",
 ) -> Path:
     from photpipe.runtime import build_solve_field_env, resolve_binary, resolve_data_dir
 
@@ -620,7 +620,7 @@ def plate_solve_image(
     downsample = ps_cfg.get("downsample")
     tweak_order = ps_cfg.get("tweak_order")
     max_objs = ps_cfg.get("max_objs", 200)
-    depth = ps_cfg.get("depth", "10,20,30,40,50")
+    depth = ps_cfg.get("depth", "10,20,30,40,60,80")
     ref_img = ps_cfg.get("astrometry_ref_image")
 
     attempts: list[dict[str, str]] = []

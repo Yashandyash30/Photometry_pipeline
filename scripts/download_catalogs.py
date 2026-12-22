@@ -38,6 +38,7 @@ ASTAP_DB_EXTS = (".1476", ".290")
 ASTROMETRY_4200_BASE_URL = "http://data.astrometry.net/4200"
 ASTROMETRY_4200_SCALES: list[tuple[int, float, float, int, float]] = [
     # (series_num, min_arcmin, max_arcmin, n_healpix_files, approx_gib)
+    (4201, 2.0, 2.8, 48, 8.4),
     (4202, 2.8, 4.0, 48, 4.8),
     (4203, 4.0, 5.6, 48, 2.5),
     (4204, 5.6, 8.0, 48, 1.3),
@@ -85,7 +86,10 @@ def select_astrometry_index_files(fov_arcmin: float) -> list[dict[str, Any]]:
     """Select Astrometry.net 4200-series index files matching a telescope FOV (arcmin)."""
     if fov_arcmin <= 0:
         raise ValueError("fov_arcmin must be positive")
-    lo = max(2.8, 0.15 * fov_arcmin)
+    # Include 4201 (2.0-2.8', ~8.4 GiB) for narrow fields (<= 8' FOV, e.g. 3.6m DOT 4K 6.8'),
+    # while excluding it for wider fields (> 8') so users do not download extra GiB unnecessarily.
+    min_quad = 2.0 if fov_arcmin <= 8.0 else 2.81
+    lo = max(min_quad, 0.15 * fov_arcmin)
     hi = max(lo * 1.6, 1.05 * fov_arcmin)
 
     selected_series: list[tuple[int, float, float, int, float]] = []

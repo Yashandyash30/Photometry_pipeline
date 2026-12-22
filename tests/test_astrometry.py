@@ -117,7 +117,7 @@ class TestAstrometry(unittest.TestCase):
         self.assertIn("--objs", sf_cmd)
         self.assertEqual(sf_cmd[sf_cmd.index("--objs") + 1], "200")
         self.assertIn("--depth", sf_cmd)
-        self.assertEqual(sf_cmd[sf_cmd.index("--depth") + 1], "10,20,30,40,50")
+        self.assertEqual(sf_cmd[sf_cmd.index("--depth") + 1], "10,20,30,40,60,80")
 
         sf_cmd_custom = astro_mod.build_solve_field_command(
             "solve-field", "/tmp/in.fits", "/tmp/out.fits", "/tmp/d", "/tmp/astrometry.cfg",
@@ -126,6 +126,29 @@ class TestAstrometry(unittest.TestCase):
         self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--cpulimit") + 1], "240")
         self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--objs") + 1], "120")
         self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--depth") + 1], "10,20,30")
+
+    def test_dot_imager_4k_binned_scale_and_solve_field_flags(self):
+        inst_1x1 = cfg_mod.load_instrument_preset("dot_imager_4k", readout_mode="1x1_1mhz")
+        inst_2x2 = cfg_mod.load_instrument_preset("dot_imager_4k", readout_mode="2x2_1mhz")
+        scale_1x1, _ = astro_mod.compute_scale_and_fov((4096, 4096), inst_1x1)
+        scale_2x2, fov_2x2 = astro_mod.compute_scale_and_fov((2148, 2148), inst_2x2)
+        self.assertAlmostEqual(scale_1x1, 0.095, places=4)
+        self.assertAlmostEqual(scale_2x2, 0.190, places=4)
+        self.assertAlmostEqual(fov_2x2 * 60.0, 2148 * 0.190 / 60.0, places=2)
+
+        sf_cmd = astro_mod.build_solve_field_command(
+            "solve-field", "/tmp/dot_r.fits", "/tmp/dot_out.fits", "/tmp/d", "/tmp/astrometry.cfg",
+            scale_arcsec=scale_2x2, scale_tolerance=0.15, ra_deg=291.0, dec_deg=80.0,
+            search_radius_deg=2.0, timeout_sec=180,
+        )
+        self.assertIn("--no-plots", sf_cmd)
+        self.assertEqual(sf_cmd[sf_cmd.index("--objs") + 1], "200")
+        self.assertEqual(sf_cmd[sf_cmd.index("--cpulimit") + 1], "180")
+        self.assertEqual(sf_cmd[sf_cmd.index("--depth") + 1], "10,20,30,40,60,80")
+        self.assertEqual(sf_cmd[sf_cmd.index("--scale-units") + 1], "arcsecperpix")
+        self.assertAlmostEqual(float(sf_cmd[sf_cmd.index("--scale-low") + 1]), 0.190 * 0.85, places=4)
+        self.assertAlmostEqual(float(sf_cmd[sf_cmd.index("--scale-high") + 1]), 0.190 * 1.15, places=4)
+        self.assertNotIn("--downsample", sf_cmd)
 
     def test_astap_glibc_mismatch_skips_cleanly_without_retrying_z(self):
         in_fits = self.tmp / "stack.fits"

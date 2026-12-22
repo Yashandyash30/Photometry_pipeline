@@ -286,7 +286,7 @@ def default_run_config(science_mode: str = "grb") -> dict[str, Any]:
             "downsample": None,
             "tweak_order": None,
             "max_objs": 200,
-            "depth": "10,20,30,40,50",
+            "depth": "10,20,30,40,60,80",
             "save_finding_chart": True,
             "finding_chart_fov_arcsec": 50.0,
         },
@@ -977,7 +977,7 @@ CONFIG_PARAM_DOCS: dict[str, dict[str, Any]] = {
     "plate_solve.downsample": _pdoc("Downsample Factor", None, "Optional solve-field --downsample integer factor (None = auto)."),
     "plate_solve.tweak_order": _pdoc("SIP Tweak Order", None, "Optional solve-field --tweak-order polynomial degree (None = solver default)."),
     "plate_solve.max_objs": _pdoc("Max Solve Objects", 200, "Maximum brightest extracted sources passed to solve-field via --objs to avoid dense-field timeouts."),
-    "plate_solve.depth": _pdoc("Solve Field Depth", "10,20,30,40,50", "Star-quad depth tiers passed to solve-field via --depth (e.g. '10,20,30,40,50')."),
+    "plate_solve.depth": _pdoc("Solve Field Depth", "10,20,30,40,60,80", "Star-quad depth tiers passed to solve-field via --depth (e.g. '10,20,30,40,60,80')."),
     "plate_solve.save_finding_chart": _pdoc("Save Finding Chart", True, "Automatically generate PNG/PDF finding charts after Stage 4 WCS."),
     "plate_solve.finding_chart_fov_arcsec": _pdoc("Finding Chart FOV", 50.0, "Square cutout field of view for Stage 4/5 finding charts.", "arcsec"),
     # Stage 5a Photometry

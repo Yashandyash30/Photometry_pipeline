@@ -330,6 +330,21 @@ class TestDownloadCatalogsAndInstall(unittest.TestCase):
         self.assertEqual(st["astrometry"]["fov"]["partial"], 1)
         self.assertEqual(st["astrometry"]["fov"]["remaining"], 156 - 18)
 
+    def test_narrow_fov_selects_4201_and_wide_fov_excludes_4201(self):
+        narrow = dc.select_astrometry_index_files(6.8)
+        narrow_series = {item["series"] for item in narrow}
+        self.assertIn(4201, narrow_series)
+        self.assertIn(4202, narrow_series)
+        self.assertIn(4204, narrow_series)
+
+        edge_8 = {item["series"] for item in dc.select_astrometry_index_files(8.0)}
+        self.assertIn(4201, edge_8)
+
+        wide = dc.select_astrometry_index_files(10.0)
+        wide_series = {item["series"] for item in wide}
+        self.assertNotIn(4201, wide_series)
+        self.assertEqual(wide_series, {4202, 4203, 4204, 4205})
+
 
 if __name__ == "__main__":
     unittest.main()

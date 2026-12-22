@@ -201,6 +201,8 @@ Catalogs install into `~/.local/share/photpipe/` (outside the git repository). B
 | **Option B: Full Offline** | `python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10` | ~10 to 13 GiB at 10' FOV (~15 GB free recommended) | Offline backup with both ASTAP and local `solve-field` (`4202` ~4.8 GiB, `4203` ~2.5 GiB, `4204` ~1.3 GiB, `4205` ~0.65 GiB, plus D80 ~1.13 GiB) |
 | **Option C: Astrometry.net Only** | `python scripts/download_catalogs.py --profile astrometry-only --fov-arcmin 10` | ~9.3 GiB at 10' FOV | ASTAP is already installed and you only want `solve-field` index tiles |
 
+> **Narrow-FOV note (3.6m DOT 4K Imager, ~6.8' FOV):** Local `solve-field` needs the `4201` index series (`2.0'`–`2.8'` quads) for ~6.8' frames—pass `--fov-arcmin 6.8` to `scripts/download_catalogs.py` to include `4201` automatically (or rely on `astap_cli` + `d80` on hosts with glibc >= 2.34).
+
 Want to skip local catalog downloads altogether and rely on online solving? Jump to **[Optional D: Online `nova.astrometry.net` API Key](#optional-d-online-novaastrometrynet-api-key)** to configure `photpipe configure-astrometry-key`.
 
 ### Preview and check progress anytime
