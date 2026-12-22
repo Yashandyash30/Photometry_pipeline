@@ -231,3 +231,4 @@ echo "     (Zero-shell-change alternative: $CONDA_NAME run -n astro_photometry p
 echo "  2. Download star catalogs:    $CONDA_NAME run -n astro_photometry python \"$REPO_ROOT/scripts/download_catalogs.py\" --astap-db d80 --fov-arcmin 10"
 echo "  3. Verify setup:              photpipe doctor"
 echo "  4. Launch interactive menu:   photpipe"
+echo "  5. (Optional) Online WCS key: photpipe configure-astrometry-key   # only needed if skipping local catalogs or enabling online fallback"

@@ -93,6 +93,39 @@ class TestDoctorCommand(unittest.TestCase):
         self.assertIn("envs/environment.yml", res.output)
         self.assertIn("download_catalogs.py", res.output)
 
+    def test_doctor_and_configure_status_never_print_api_key(self):
+        sentinel = "SENTINEL_SECRET_KEY_XYZ987"
+        fake_site = {
+            "_config_path": str(self.root / "machine.yaml"),
+            "_config_source": "xdg",
+            "envs": {"astro_env": "astro_photometry", "autophot_env": "autophot", "pyraf_env": "pyraf"},
+            "astrometry": {"astap_bin": None, "astap_db_dir": None, "solve_field_bin": "solve-field", "astrometry_index_dir": None},
+            "daophot": {"daophot_bin": "daophot", "allstar_bin": "allstar", "opt_template_dir": str(self.root / "no_opt")},
+        }
+
+        def fake_resolve_env(role, cfg):
+            return {"cmd_prefix": ["/usr/bin/python3"], "env_prefix": Path("/usr"), "bin_dir": Path("/usr/bin"), "env_name": role, "method": "active_python", "found": role == "astro"}
+
+        with mock.patch.object(cli_mod, "load_site_config", return_value=fake_site), \
+             mock.patch.object(cli_mod, "resolve_env_command", side_effect=fake_resolve_env), \
+             mock.patch.object(cli_mod, "_probe_env", return_value=(True, "pkgs OK")), \
+             mock.patch.object(cli_mod, "_probe_tkinter", return_value=(True, "Tk 8.6")), \
+             mock.patch.object(cli_mod, "_probe_daophot_bin", return_value=(False, "missing", "not configured", None)), \
+             mock.patch("photpipe.runtime.resolve_astap", return_value={"bin_path": None, "db_dir": None, "db_count": 0, "db_tags": []}), \
+             mock.patch("photpipe.runtime.resolve_binary", return_value=None), \
+             mock.patch("photpipe.runtime.resolve_data_dir", return_value=None), \
+             mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=(sentinel, "keyring")):
+            res_doc = self.runner.invoke(cli_mod.app, ["doctor"])
+            res_st = self.runner.invoke(cli_mod.app, ["configure-astrometry-key", "--status"])
+
+        self.assertEqual(res_doc.exit_code, 0, res_doc.output)
+        self.assertIn("source=keyring", res_doc.output)
+        self.assertNotIn(sentinel, res_doc.output)
+
+        self.assertEqual(res_st.exit_code, 0, res_st.output)
+        self.assertIn("configured (source=keyring)", res_st.output)
+        self.assertNotIn(sentinel, res_st.output)
+
 
 if __name__ == "__main__":
     unittest.main()

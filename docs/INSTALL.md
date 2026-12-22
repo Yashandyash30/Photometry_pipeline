@@ -153,6 +153,25 @@ ASTAP database guide:
 
 Using `--fov-arcmin` downloads only the 4200-series Astrometry.net quad scales relevant to your camera instead of the entire ~30 GB sky archive. Use `--data-dir <path>` if you want to store catalogs on a shared scratch volume.
 
+### Optional: Online `nova.astrometry.net` API key
+
+Local `ASTAP` and `solve-field` run first and work completely offline. If you want optional online fallback via `nova.astrometry.net`, configure an API key (never stored in `machine.yaml` or `site.yaml`):
+
+```bash
+# Interactive hidden prompt (saves to OS keyring, or falls back to chmod 600 ~/.astropy/config/astroquery.cfg)
+photpipe configure-astrometry-key
+
+# Explicit storage target, status check (never prints the key), or removal
+photpipe configure-astrometry-key --storage config
+photpipe configure-astrometry-key --status
+photpipe configure-astrometry-key --clear
+
+# Headless / HPC / CI alternative via environment variable
+export PHOTPIPE_ASTROMETRY_API_KEY="<your-key>"
+```
+
+Privacy note: even with `publicly_visible='n'` and source-list upload (`force_image_upload=False`), `nova.astrometry.net` job logs (including solved RA/Dec) are accessible to anyone who knows the job ID. Keep unpublished transient or Target-of-Opportunity (ToO) frames on local `ASTAP` / `solve-field`.
+
 ---
 
 ## 7. Step 4: Activate the Environment and Verify (`photpipe doctor`)
@@ -320,7 +339,7 @@ daophot:
 | `PHOTPIPE_PREPROC_BACKEND` | Stages 1 and 3 backend (`auto`, `python`, `pyraf`) |
 | `PHOTPIPE_ASTAP_BIN` / `PHOTPIPE_ASTAP_DB_DIR` | `astrometry.astap_bin` / `astap_db_dir` |
 | `PHOTPIPE_SOLVE_FIELD_BIN` / `PHOTPIPE_ASTROMETRY_INDEX_DIR` | `astrometry.solve_field_bin` / `astrometry_index_dir` |
-| `ASTROMETRY_API_KEY` | `astrometry.astrometry_net_api_key` |
+| `PHOTPIPE_ASTROMETRY_API_KEY` | Optional `nova.astrometry.net` API key (env > keyring > `~/.astropy/config/astroquery.cfg`; not stored in `machine.yaml`) |
 | `PHOTPIPE_DAOPHOT_BACKEND` / `PHOTPIPE_DAOPHOT_CONTAINER` / `PHOTPIPE_DAOPHOT_SIF` | Stage 5a backend, Distrobox name, Apptainer `.sif` |
 | `PHOTPIPE_DAOPHOT_BIN_DIR` / `PHOTPIPE_DAOPHOT_BIN` / `PHOTPIPE_ALLSTAR_BIN` / `PHOTPIPE_OPT_TEMPLATE_DIR` | Stage 5a binary directory, executable paths, `.opt` template dir |
 

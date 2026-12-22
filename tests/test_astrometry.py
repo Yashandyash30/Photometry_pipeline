@@ -219,6 +219,63 @@ class TestAstrometry(unittest.TestCase):
                 astro_mod.plate_solve_image(solved_in, self.tmp / "force_out.fits", self.run_cfg, self.site, self.inst, force=True)
             self.assertIn("forced_called", str(ctx.exception))
 
+    def test_online_solver_skips_without_key_and_handles_outcomes(self):
+        import types
+        from astropy import log as astropy_log
+
+        in_fits = self.tmp / "stack_online.fits"
+        _write_fits(in_fits, (494, 494))
+        tmp_dir = self.tmp / "online_tmp"
+        tmp_dir.mkdir()
+
+        # 1. Missing key -> returns None cleanly (skipped, no exception)
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=(None, "missing")):
+            out_none = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertIsNone(out_none)
+
+        # 2. Valid key -> passes force_image_upload=False, publicly_visible='n', restores astropy.log level
+        seen_kwargs = {}
+        orig_level = astropy_log.level
+
+        class _FakeANet:
+            api_key = None
+
+            def solve_from_image(self, path, **kw):
+                seen_kwargs.update(kw)
+                return _make_tan_wcs_header((494, 494), scale_arcsec=0.64)
+
+        fake_mod = types.SimpleNamespace(AstrometryNet=_FakeANet)
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": fake_mod}):
+            out_ok = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertTrue(out_ok is not None and out_ok.is_file())
+        self.assertIs(seen_kwargs.get("force_image_upload"), False)
+        self.assertEqual(seen_kwargs.get("publicly_visible"), "n")
+        self.assertEqual(astropy_log.level, orig_level)
+
+        # 3. Empty dict -> RuntimeError; TimeoutError -> TimeoutError
+        class _EmptyANet:
+            api_key = None
+
+            def solve_from_image(self, path, **kw):
+                return {}
+
+        class _TimeoutANet:
+            api_key = None
+
+            def solve_from_image(self, path, **kw):
+                raise TimeoutError("timed out")
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_EmptyANet)}):
+            with self.assertRaises(RuntimeError):
+                astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_TimeoutANet)}):
+            with self.assertRaises(TimeoutError):
+                astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+
 
 if __name__ == "__main__":
     unittest.main()

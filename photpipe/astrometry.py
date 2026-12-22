@@ -461,19 +461,41 @@ def _solve_astrometry_online(
     dec_deg: float | None,
     search_radius_deg: float,
     timeout_sec: int,
-) -> Path:
-    try:
-        from astroquery.astrometry_net import AstrometryNet
-    except ImportError as exc:
-        raise ImportError("astroquery.astrometry_net is not installed.") from exc
+) -> Path | None:
+    from astropy import log as astropy_log
+    from photpipe.runtime import resolve_astrometry_api_key
 
-    api_key = (site_cfg.get("astrometry") or {}).get("astrometry_net_api_key") or os.environ.get("ASTROMETRY_API_KEY")
+    api_key, key_source = resolve_astrometry_api_key()
     if not api_key:
-        raise ValueError("Astrometry.net API key missing (set astrometry_net_api_key in site.yaml or ASTROMETRY_API_KEY).")
+        print(
+            "[Stage 4] INFO: Astrometry.net online fallback skipped "
+            "(no API key configured; run 'photpipe configure-astrometry-key' to enable)."
+        )
+        return None
+
+    prev_level = astropy_log.level
+    try:
+        astropy_log.setLevel("ERROR")
+        try:
+            from astroquery.astrometry_net import AstrometryNet
+        except ImportError as exc:
+            raise ImportError("astroquery.astrometry_net is not installed.") from exc
+    finally:
+        astropy_log.setLevel(prev_level)
+
+    print(
+        f"[Stage 4] INFO: Submitting source list to nova.astrometry.net "
+        f"(key source={key_source}, publicly_visible='n'; note that job logs "
+        "including solved RA/Dec remain accessible to anyone who knows the job ID)."
+    )
 
     ast = AstrometryNet()
     ast.api_key = api_key
-    kwargs: dict[str, Any] = {"solve_timeout": int(timeout_sec)}
+    kwargs: dict[str, Any] = {
+        "solve_timeout": int(timeout_sec),
+        "force_image_upload": False,
+        "publicly_visible": "n",
+    }
     if scale_arcsec is not None and scale_arcsec > 0:
         kwargs["scale_units"] = "arcsecperpix"
         kwargs["scale_type"] = "ul"
@@ -484,8 +506,12 @@ def _solve_astrometry_online(
         kwargs["center_dec"] = float(dec_deg)
         kwargs["radius"] = float(search_radius_deg)
 
-    wcs_hdr = ast.solve_from_image(str(input_fits), **kwargs)
-    if not wcs_hdr:
+    try:
+        wcs_hdr = ast.solve_from_image(str(input_fits), **kwargs)
+    except TimeoutError as exc:
+        raise TimeoutError(f"Astrometry.net online solve timed out after {int(timeout_sec)}s.") from exc
+
+    if not isinstance(wcs_hdr, fits.Header) or len(wcs_hdr) == 0:
         raise RuntimeError("Astrometry.net online API returned no WCS solution.")
 
     out_p = tmp_dir / "online_merged.fits"
@@ -568,6 +594,9 @@ def plate_solve_image(
                 cand_fits = _solve_ref_image(in_p, tmp_dir, ref_img)
             elif solver_name == "astrometry_online":
                 cand_fits = _solve_astrometry_online(in_p, tmp_dir, site_cfg, scale_as, scale_tol, ra_seed, dec_seed, search_rad, timeout_sec)
+                if cand_fits is None:
+                    attempts.append({"solver": solver_name, "status": "skipped", "detail": "no API key configured"})
+                    continue
             else:
                 raise ValueError(f"Unsupported solver: {solver_name}")
 

@@ -1190,6 +1190,7 @@ def doctor(
         check_container_runtime,
         default_machine_config_path,
         resolve_astap,
+        resolve_astrometry_api_key,
         resolve_binary,
         resolve_data_dir,
     )
@@ -1396,6 +1397,22 @@ def doctor(
     missing_opt = [f for f in opt_files if not (opt_dir and (opt_dir / f).is_file())]
     _add("Optional: 5a", "OPT Templates", "PASS" if not missing_opt else "OPTIONAL", f"{opt_dir} (all 3 present)" if not missing_opt else f"Missing: {missing_opt}")
 
+    api_key, api_src = resolve_astrometry_api_key()
+    if api_key:
+        _add(
+            "Optional",
+            "Online Astrometry.net API Key",
+            "PASS",
+            f"configured (source={api_src})",
+        )
+    else:
+        _add(
+            "Optional",
+            "Online Astrometry.net API Key",
+            "OPTIONAL",
+            "not configured — local ASTAP/solve-field work offline; run 'photpipe configure-astrometry-key' to enable optional online fallback",
+        )
+
     jup_bin = shutil.which("jupytext")
     _add("Dev", "Jupytext", "PASS" if jup_bin else "OPTIONAL", jup_bin or "not found on PATH (only needed for notebook sync)")
 
@@ -1404,6 +1421,66 @@ def doctor(
         console.print("\n[bold yellow]Suggested fixes:[/bold yellow]")
         for line in remediations:
             console.print(line)
+
+
+@app.command(name="configure-astrometry-key")
+def configure_astrometry_key(
+    storage: str = typer.Option("auto", "--storage", help="Where to save key: auto | keyring | config"),
+    clear: bool = typer.Option(False, "--clear", help="Remove saved Astrometry.net API key from keyring and astroquery.cfg"),
+    status: bool = typer.Option(False, "--status", help="Show whether an Astrometry.net API key is configured (never prints key)"),
+) -> None:
+    """Interactively configure, inspect, or clear the optional nova.astrometry.net API key."""
+    import getpass
+    from photpipe.runtime import (
+        clear_astrometry_api_key,
+        resolve_astrometry_api_key,
+        save_astrometry_api_key,
+    )
+
+    if status:
+        key, src = resolve_astrometry_api_key()
+        if key:
+            console.print(f"[green]Astrometry.net API key: configured (source={src})[/green]")
+        else:
+            console.print("[yellow]Astrometry.net API key: not configured[/yellow]")
+        return
+
+    if clear:
+        res = clear_astrometry_api_key()
+        removed = []
+        if res["cleared_keyring"]:
+            removed.append("keyring")
+        removed.extend(res["cleared_configs"])
+        if removed:
+            console.print(f"[green]Cleared Astrometry.net API key from: {', '.join(removed)}[/green]")
+        else:
+            console.print("[yellow]No stored Astrometry.net API key found in keyring or astroquery.cfg.[/yellow]")
+        if res["env_still_set"]:
+            console.print(
+                "[yellow]Note: PHOTPIPE_ASTROMETRY_API_KEY is still exported in this shell. "
+                "Run `unset PHOTPIPE_ASTROMETRY_API_KEY` to clear it.[/yellow]"
+            )
+        return
+
+    console.print("Get a free API key at: [cyan]https://nova.astrometry.net/api_help[/cyan]")
+    console.print(
+        "[dim]Privacy note: Even with publicly_visible='n' and source-list upload, nova.astrometry.net "
+        "job logs (including solved RA/Dec) are accessible to anyone who knows the job ID. "
+        "Keep unpublished transient/ToO frames on local ASTAP / solve-field.[/dim]"
+    )
+    try:
+        raw_key = getpass.getpass("Astrometry.net API key (input hidden): ")
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n[yellow]Cancelled.[/yellow]")
+        raise typer.Exit(0)
+
+    try:
+        dest = save_astrometry_api_key(raw_key, storage=storage)
+    except Exception as exc:
+        console.print(f"[red]Failed to save API key: {exc}[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[green]Saved Astrometry.net API key to {dest}.[/green]")
 
 
 @app.command()

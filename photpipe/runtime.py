@@ -7,6 +7,7 @@ can import it without pulling CLI or scientific dependencies.
 
 from __future__ import annotations
 
+import configparser
 import copy
 import getpass
 import glob
@@ -16,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -738,4 +740,156 @@ def check_container_runtime() -> dict[str, Any]:
         "subuid_ok": _has_subid_entry(Path("/etc/subuid"), user, uid_str),
         "subgid_ok": _has_subid_entry(Path("/etc/subgid"), user, uid_str),
         "apparmor_userns_restricted": apparmor_restricted,
+    }
+
+
+_ASTROQUERY_KEYRING_SERVICE = "astroquery:astrometry_net"
+
+
+def _astroquery_cfg_candidates() -> list[Path]:
+    """Return candidate astroquery.cfg paths without importing astropy at module import time."""
+    paths: list[Path] = []
+    try:
+        import astropy.config as _acfg  # lazy import
+
+        p = Path(_acfg.get_config_dir()) / "astroquery.cfg"
+        paths.append(p)
+    except Exception:
+        pass
+    default_p = Path.home() / ".astropy" / "config" / "astroquery.cfg"
+    if default_p not in paths:
+        paths.append(default_p)
+    return paths
+
+
+def _read_key_from_astroquery_cfg(cfg_path: Path) -> str | None:
+    if not cfg_path.is_file():
+        return None
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(cfg_path, encoding="utf-8")
+    except Exception:
+        return None
+    if cp.has_section("astrometry_net") and cp.has_option("astrometry_net", "api_key"):
+        val = (cp.get("astrometry_net", "api_key") or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _write_astroquery_cfg_secure(cfg_path: Path, cp: configparser.ConfigParser) -> None:
+    """Atomically write astroquery.cfg with 0o600 permissions so secrets are never world-readable."""
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".astroquery_", suffix=".tmp", dir=str(cfg_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            cp.write(fh)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cfg_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def resolve_astrometry_api_key() -> tuple[str | None, str]:
+    """Resolve optional nova.astrometry.net API key without reading machine.yaml/site.yaml.
+
+    Precedence:
+      1. Env var `PHOTPIPE_ASTROMETRY_API_KEY` -> `"env:PHOTPIPE_ASTROMETRY_API_KEY"`
+      2. OS keyring (`astroquery:astrometry_net`) -> `"keyring"`
+      3. Astroquery config (`~/.astropy/config/astroquery.cfg`) -> `"astroquery.cfg"`
+      4. `(None, "missing")`
+    """
+    env_val = (os.environ.get("PHOTPIPE_ASTROMETRY_API_KEY") or "").strip()
+    if env_val:
+        return env_val, "env:PHOTPIPE_ASTROMETRY_API_KEY"
+
+    try:
+        import keyring  # type: ignore[import-not-found]
+
+        for user_arg in ("", None):
+            try:
+                kr_val = keyring.get_password(_ASTROQUERY_KEYRING_SERVICE, user_arg)
+            except Exception:
+                kr_val = None
+            if kr_val and str(kr_val).strip():
+                return str(kr_val).strip(), "keyring"
+    except Exception:
+        pass
+
+    for cfg_p in _astroquery_cfg_candidates():
+        val = _read_key_from_astroquery_cfg(cfg_p)
+        if val:
+            return val, "astroquery.cfg"
+
+    return None, "missing"
+
+
+def save_astrometry_api_key(key: str, storage: str = "auto") -> str:
+    """Save nova.astrometry.net API key to OS keyring or chmod-600 astroquery.cfg."""
+    clean = (key or "").strip()
+    if not clean:
+        raise ValueError("Astrometry.net API key cannot be empty.")
+
+    mode = str(storage or "auto").strip().lower()
+    if mode not in ("auto", "keyring", "config"):
+        raise ValueError(f"Unsupported storage '{storage}'. Choose from: auto, keyring, config.")
+
+    if mode in ("auto", "keyring"):
+        try:
+            import keyring  # type: ignore[import-not-found]
+
+            keyring.set_password(_ASTROQUERY_KEYRING_SERVICE, None, clean)
+            return "keyring"
+        except Exception as exc:
+            if mode == "keyring":
+                raise RuntimeError(f"OS keyring backend unavailable: {exc}") from exc
+
+    cfg_path = _astroquery_cfg_candidates()[0]
+    cp = configparser.ConfigParser()
+    if cfg_path.is_file():
+        cp.read(cfg_path, encoding="utf-8")
+    if not cp.has_section("astrometry_net"):
+        cp.add_section("astrometry_net")
+    cp.set("astrometry_net", "api_key", clean)
+    _write_astroquery_cfg_secure(cfg_path, cp)
+    return f"astroquery.cfg ({cfg_path})"
+
+
+def clear_astrometry_api_key() -> dict[str, Any]:
+    """Remove saved nova.astrometry.net API key from keyring and astroquery.cfg."""
+    cleared_keyring = False
+    try:
+        import keyring  # type: ignore[import-not-found]
+
+        for user_arg in ("", None):
+            try:
+                keyring.delete_password(_ASTROQUERY_KEYRING_SERVICE, user_arg)
+                cleared_keyring = True
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    cleared_configs: list[str] = []
+    for cfg_p in _astroquery_cfg_candidates():
+        if not cfg_p.is_file():
+            continue
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(cfg_p, encoding="utf-8")
+        except Exception:
+            continue
+        if cp.has_section("astrometry_net") and cp.has_option("astrometry_net", "api_key"):
+            cp.remove_option("astrometry_net", "api_key")
+            _write_astroquery_cfg_secure(cfg_p, cp)
+            cleared_configs.append(str(cfg_p))
+
+    env_still_set = bool((os.environ.get("PHOTPIPE_ASTROMETRY_API_KEY") or "").strip())
+    return {
+        "cleared_keyring": cleared_keyring,
+        "cleared_configs": cleared_configs,
+        "env_still_set": env_still_set,
     }

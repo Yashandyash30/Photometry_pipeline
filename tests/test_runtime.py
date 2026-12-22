@@ -183,6 +183,72 @@ class TestRuntimeResolver(unittest.TestCase):
         # Dry run must not create downloaded files
         self.assertFalse((self.root / "data").exists())
 
+    def test_astrometry_api_key_precedence_secure_config_and_clear(self):
+        cfg_file = self.root / "astropy_cfg" / "astroquery.cfg"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text("[other_section]\nkeep_me = yes\n", encoding="utf-8")
+
+        fake_keyring = mock.MagicMock()
+        fake_keyring.get_password.return_value = "KEYRING_SECRET_VAL"
+
+        base_env = {k: v for k, v in os.environ.items() if k != "PHOTPIPE_ASTROMETRY_API_KEY"}
+        with mock.patch.object(rt, "_astroquery_cfg_candidates", return_value=[cfg_file]):
+            # 1. Missing when env/keyring/cfg all absent
+            fake_keyring.get_password.return_value = None
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                self.assertEqual(rt.resolve_astrometry_api_key(), (None, "missing"))
+
+            # 2. Save to config with auto fallback when keyring raises (headless server)
+            fake_keyring.set_password.side_effect = RuntimeError("No keyring backend")
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                dest = rt.save_astrometry_api_key("CFG_SECRET_VAL", storage="auto")
+            self.assertIn("astroquery.cfg", dest)
+            # Check 0o600 permissions and unrelated section preservation
+            mode = cfg_file.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            txt = cfg_file.read_text(encoding="utf-8")
+            self.assertIn("keep_me = yes", txt)
+            self.assertIn("CFG_SECRET_VAL", txt)
+
+            # 3. Config resolves when env & keyring absent (and keyring raises gracefully)
+            fake_keyring.get_password.side_effect = RuntimeError("headless dbus error")
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                self.assertEqual(rt.resolve_astrometry_api_key(), ("CFG_SECRET_VAL", "astroquery.cfg"))
+
+            # 4. Keyring beats astroquery.cfg
+            fake_keyring.get_password.side_effect = None
+            fake_keyring.get_password.return_value = "KEYRING_SECRET_VAL"
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                self.assertEqual(rt.resolve_astrometry_api_key(), ("KEYRING_SECRET_VAL", "keyring"))
+
+            # 5. Env var beats keyring and astroquery.cfg
+            with mock.patch.dict(os.environ, {**base_env, "PHOTPIPE_ASTROMETRY_API_KEY": "ENV_SECRET_VAL"}, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                self.assertEqual(rt.resolve_astrometry_api_key(), ("ENV_SECRET_VAL", "env:PHOTPIPE_ASTROMETRY_API_KEY"))
+
+            # 6. Clear removes key from config while preserving unrelated section
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+                res = rt.clear_astrometry_api_key()
+            self.assertIn(str(cfg_file), res["cleared_configs"])
+            self.assertIn("keep_me = yes", cfg_file.read_text(encoding="utf-8"))
+            self.assertNotIn("CFG_SECRET_VAL", cfg_file.read_text(encoding="utf-8"))
+
+    def test_install_sh_dry_run_non_blocking_with_closed_stdin(self):
+        proc = subprocess.run(
+            ["bash", str(rt.REPO_ROOT / "scripts" / "install.sh"), "--dry-run"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("configure-astrometry-key", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

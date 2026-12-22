@@ -86,6 +86,7 @@ Picking an ASTAP database:
 - `d80` (~1.13 GiB): deep small-FOV imagers (for example 3.6m DOT 4K or ADFOSC, 6' to 15' FOV).
 - `d50` (~859 MiB): medium-FOV telescopes (15' to 45' FOV).
 - `d20` (~381 MiB): fast wide-FOV cameras (>45' FOV).
+- **Optional online plate-solving fallback (`nova.astrometry.net`):** Run `photpipe configure-astrometry-key` (hidden prompt, stored in OS keyring or `chmod 600` `~/.astropy/config/astroquery.cfg`), or export `PHOTPIPE_ASTROMETRY_API_KEY` on HPC/CI. Keep unpublished transient/ToO frames on local `ASTAP` or `solve-field`, because `nova.astrometry.net` job logs (including solved RA/Dec) are accessible to anyone who knows the job ID.
 
 ### Step 4: Activate the environment and run `photpipe doctor`
 
