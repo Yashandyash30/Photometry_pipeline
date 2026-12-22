@@ -343,7 +343,33 @@ class TestDownloadCatalogsAndInstall(unittest.TestCase):
         wide = dc.select_astrometry_index_files(10.0)
         wide_series = {item["series"] for item in wide}
         self.assertNotIn(4201, wide_series)
+        self.assertNotIn(4200, wide_series)
         self.assertEqual(wide_series, {4202, 4203, 4204, 4205})
+
+        # Official 4201 scale range label must be 2.8'-4.0'
+        s4201 = next(item for item in narrow if item["series"] == 4201)
+        self.assertEqual(s4201["scale_arcmin"], (2.8, 4.0))
+
+        # --profile full at fov=10.0 includes 4202-4210 (excludes 4200/4201)
+        full_10 = dc.select_astrometry_index_files(10.0, include_wide=True)
+        full_10_series = {item["series"] for item in full_10}
+        self.assertEqual(full_10_series, {4202, 4203, 4204, 4205, 4206, 4207, 4208, 4209, 4210})
+        self.assertNotIn(4200, full_10_series)
+        self.assertNotIn(4201, full_10_series)
+        self.assertEqual(len(full_10), 183)
+        # Verify single-file layout for 4208-4210 and 12-tile layout for 4206-4207
+        fnames_10 = {item["filename"] for item in full_10}
+        self.assertIn("index-4206-00.fits", fnames_10)
+        self.assertIn("index-4207-11.fits", fnames_10)
+        self.assertIn("index-4208.fits", fnames_10)
+        self.assertIn("index-4209.fits", fnames_10)
+        self.assertIn("index-4210.fits", fnames_10)
+
+        # --profile full at fov=6.8 includes 4201-4210 (excludes 4200)
+        full_68 = dc.select_astrometry_index_files(6.8, include_wide=True)
+        full_68_series = {item["series"] for item in full_68}
+        self.assertEqual(full_68_series, {4201, 4202, 4203, 4204, 4205, 4206, 4207, 4208, 4209, 4210})
+        self.assertNotIn(4200, full_68_series)
 
 
 if __name__ == "__main__":

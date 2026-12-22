@@ -34,20 +34,21 @@ USER_AGENT = "curl/8.0"
 ASTAP_RSS_URL = "https://sourceforge.net/projects/astap-program/rss?path=/star_databases"
 ASTAP_DB_EXTS = (".1476", ".290")
 
-# Astrometry.net 4200-series (2MASS) quad scale ranges in arcminutes & approx total GiB per series.
+# Astrometry.net 4200-series (2MASS) official quad scale ranges in arcminutes & HEAD-verified layouts.
+# 4201-4204: 48 HEALPix tiles; 4205-4207: 12 HEALPix tiles; 4208-4210: 1 all-sky file.
 ASTROMETRY_4200_BASE_URL = "http://data.astrometry.net/4200"
 ASTROMETRY_4200_SCALES: list[tuple[int, float, float, int, float]] = [
     # (series_num, min_arcmin, max_arcmin, n_healpix_files, approx_gib)
-    (4201, 2.0, 2.8, 48, 8.4),
-    (4202, 2.8, 4.0, 48, 4.8),
-    (4203, 4.0, 5.6, 48, 2.5),
-    (4204, 5.6, 8.0, 48, 1.3),
-    (4205, 8.0, 11.0, 12, 0.65),
-    (4206, 11.0, 16.0, 12, 0.35),
-    (4207, 16.0, 22.0, 12, 0.17),
-    (4208, 22.0, 30.0, 1, 0.08),
-    (4209, 30.0, 42.0, 1, 0.04),
-    (4210, 42.0, 60.0, 1, 0.02),
+    (4201, 2.8, 4.0, 48, 8.4),
+    (4202, 4.0, 5.6, 48, 4.8),
+    (4203, 5.6, 8.0, 48, 2.5),
+    (4204, 8.0, 11.0, 48, 1.3),
+    (4205, 11.0, 16.0, 12, 0.65),
+    (4206, 16.0, 22.0, 12, 0.31),
+    (4207, 22.0, 30.0, 12, 0.15),
+    (4208, 30.0, 42.0, 1, 0.08),
+    (4209, 42.0, 60.0, 1, 0.04),
+    (4210, 60.0, 85.0, 1, 0.02),
 ]
 
 # Live-verified SourceForge ASTAP star database archives.
@@ -82,15 +83,23 @@ def default_data_root() -> Path:
     return base / "photpipe"
 
 
-def select_astrometry_index_files(fov_arcmin: float) -> list[dict[str, Any]]:
-    """Select Astrometry.net 4200-series index files matching a telescope FOV (arcmin)."""
+def select_astrometry_index_files(
+    fov_arcmin: float,
+    include_wide: bool = False,
+) -> list[dict[str, Any]]:
+    """Select Astrometry.net 4200-series index files matching a telescope FOV (arcmin).
+
+    When `include_wide=True` (used by `--profile full`), also includes all wider-field
+    series up through `4210` (`4206`–`4210`, ~0.60 GiB total) while keeping `4201`
+    gated strictly to narrow fields (`fov_arcmin <= 8.0`).
+    """
     if fov_arcmin <= 0:
         raise ValueError("fov_arcmin must be positive")
-    # Include 4201 (2.0-2.8', ~8.4 GiB) for narrow fields (<= 8' FOV, e.g. 3.6m DOT 4K 6.8'),
+    # Include 4201 (2.8-4.0', ~8.4 GiB) only for narrow fields (<= 8' FOV, e.g. 3.6m DOT 4K 6.8'),
     # while excluding it for wider fields (> 8') so users do not download extra GiB unnecessarily.
-    min_quad = 2.0 if fov_arcmin <= 8.0 else 2.81
+    min_quad = 2.8 if fov_arcmin <= 8.0 else 4.01
     lo = max(min_quad, 0.15 * fov_arcmin)
-    hi = max(lo * 1.6, 1.05 * fov_arcmin)
+    hi = max(lo * 1.6, 1.25 * fov_arcmin)
 
     selected_series: list[tuple[int, float, float, int, float]] = []
     for entry in ASTROMETRY_4200_SCALES:
@@ -100,6 +109,12 @@ def select_astrometry_index_files(fov_arcmin: float) -> list[dict[str, Any]]:
 
     if not selected_series:
         selected_series = [ASTROMETRY_4200_SCALES[0] if fov_arcmin < 4.0 else ASTROMETRY_4200_SCALES[-1]]
+
+    if include_wide:
+        max_sel = max(e[0] for e in selected_series)
+        for entry in ASTROMETRY_4200_SCALES:
+            if entry[0] > max_sel:
+                selected_series.append(entry)
 
     files: list[dict[str, Any]] = []
     for series, s_lo, s_hi, n_hp, approx_gib in selected_series:
@@ -465,6 +480,7 @@ def _count_existing_astap_files(dest_dir: Path, db_key: str | None = None) -> in
 def inspect_catalog_status(
     data_dir: Path | None = None,
     fov_arcmin: float | None = None,
+    include_wide: bool = False,
 ) -> dict[str, Any]:
     """Read-only status inspection of installed and partial catalog downloads."""
     root = (data_dir or default_data_root()).expanduser().resolve()
@@ -499,7 +515,7 @@ def inspect_catalog_status(
 
     fov_info: dict[str, Any] | None = None
     if fov_arcmin is not None:
-        items = select_astrometry_index_files(fov_arcmin)
+        items = select_astrometry_index_files(fov_arcmin, include_wide=include_wide)
         done_names = {p.name for p in valid_fits}
         part_names = {p["name"][:-5] for p in idx_parts if p["name"].endswith(".part")}
         for it in items:
@@ -710,7 +726,7 @@ def run_download(
     # ── 2. Astrometry.net FOV-scoped Index Files ───────────────────────────
     if do_astrometry:
         assert eff_fov is not None
-        items = select_astrometry_index_files(eff_fov)
+        items = select_astrometry_index_files(eff_fov, include_wide=(profile == "full"))
         dest_dir = root / "astrometry_indices"
         series_list = sorted({it["series"] for it in items})
         est_gib = _estimate_series_gib(series_list)
@@ -845,7 +861,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.status:
-        st = inspect_catalog_status(data_dir=args.data_dir, fov_arcmin=args.fov_arcmin)
+        st = inspect_catalog_status(
+            data_dir=args.data_dir,
+            fov_arcmin=args.fov_arcmin,
+            include_wide=(args.profile == "full"),
+        )
         print_catalog_status(st, script_path=Path(__file__).resolve())
         return 0
 

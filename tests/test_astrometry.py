@@ -150,6 +150,100 @@ class TestAstrometry(unittest.TestCase):
         self.assertAlmostEqual(float(sf_cmd[sf_cmd.index("--scale-high") + 1]), 0.190 * 1.15, places=4)
         self.assertNotIn("--downsample", sf_cmd)
 
+    def test_missing_header_radec_warning_and_suppression(self):
+        import io
+        from contextlib import redirect_stdout
+
+        in_missing = self.tmp / "no_radec.fits"
+        _write_fits(in_missing, (64, 64), fits.Header({"GAIN": 4.5}))
+        in_present = self.tmp / "has_radec.fits"
+        _write_fits(in_present, (64, 64), fits.Header({"GAIN": 4.5, "OBJRA": "16:34:59.46", "OBJDEC": "+26:34:57.4"}))
+
+        self.assertFalse(astro_mod._header_has_usable_radec(fits.getheader(in_missing), self.inst))
+        self.assertTrue(astro_mod._header_has_usable_radec(fits.getheader(in_present), self.inst))
+
+        def _fake_solve(in_p, tmp_dir, *args, **kwargs):
+            out = tmp_dir / "solved.fits"
+            _write_fits(out, (64, 64), _make_tan_wcs_header(shape=(64, 64)))
+            return out
+
+        rcfg = dict(self.run_cfg)
+        rcfg["plate_solve"] = dict(self.run_cfg["plate_solve"], solver="astrometry_local", strict=True)
+
+        buf1 = io.StringIO()
+        with mock.patch.object(astro_mod, "_solve_astrometry_local", side_effect=_fake_solve), redirect_stdout(buf1):
+            astro_mod.plate_solve_image(in_missing, self.tmp / "out1.fits", rcfg, self.site, self.inst, force=True)
+        self.assertEqual(buf1.getvalue().count("FITS header has no usable RA/Dec"), 1)
+
+        buf2 = io.StringIO()
+        with mock.patch.object(astro_mod, "_solve_astrometry_local", side_effect=_fake_solve), redirect_stdout(buf2):
+            astro_mod.plate_solve_image(in_present, self.tmp / "out2.fits", rcfg, self.site, self.inst, force=True)
+        self.assertNotIn("FITS header has no usable RA/Dec", buf2.getvalue())
+
+    def test_solve_field_wider_radius_retry_and_no_retry_on_cpu_or_missing_indices(self):
+        in_fits = self.tmp / "stack.fits"
+        _write_fits(in_fits, (64, 64), fits.Header({"GAIN": 4.5}))
+        idx_dir = self.tmp / "indices_retry"
+        idx_dir.mkdir()
+        (idx_dir / "index-4201-00.fits").write_bytes(b"SIMPLE  =                    T" + b" " * 80)
+        site = dict(self.site)
+        site["astrometry"] = dict(self.site["astrometry"], solve_field_bin="/bin/true", astrometry_index_dir=str(idx_dir))
+
+        # 1. Clean "Did not solve" at radius=2.0 -> retries once at radius=5.0 with remaining cpulimit
+        tmp1 = self.tmp / "sf_retry_ok"
+        tmp1.mkdir()
+        calls_1: list[list[str]] = []
+
+        def fake_retry_ok(cmd, **kwargs):
+            calls_1.append(cmd)
+            if len(calls_1) == 1:
+                return mock.Mock(returncode=0, stdout="Field 1: did not solve.\nDid not solve (or no WCS file was written).", stderr="")
+            out_p = Path(cmd[cmd.index("--new-fits") + 1])
+            _write_fits(out_p, (64, 64), _make_tan_wcs_header(shape=(64, 64), ra=291.0, dec=80.0, scale_arcsec=0.19))
+            return mock.Mock(returncode=0, stdout="solved", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_retry_ok):
+            res_p = astro_mod._solve_astrometry_local(
+                in_fits, tmp1, site, 0.19, 0.15, 2.0, 291.0, 80.0, 120
+            )
+        self.assertTrue(res_p.is_file())
+        self.assertEqual(len(calls_1), 2)
+        self.assertEqual(calls_1[0][calls_1[0].index("--radius") + 1], "2.00")
+        self.assertEqual(calls_1[1][calls_1[1].index("--radius") + 1], "5.00")
+        self.assertLessEqual(int(calls_1[1][calls_1[1].index("--cpulimit") + 1]), 120)
+
+        # 2. CPU time limit reached -> must NOT retry
+        tmp2 = self.tmp / "sf_retry_cpu"
+        tmp2.mkdir()
+        calls_2: list[list[str]] = []
+
+        def fake_cpu(cmd, **kwargs):
+            calls_2.append(cmd)
+            return mock.Mock(returncode=0, stdout="CPU time limit reached!\nDid not solve.", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_cpu):
+            with self.assertRaises(RuntimeError):
+                astro_mod._solve_astrometry_local(in_fits, tmp2, site, 0.19, 0.15, 2.0, 291.0, 80.0, 120)
+        self.assertEqual(len(calls_2), 1)
+
+        # 3. Missing indices -> must NOT retry
+        empty_idx = self.tmp / "empty_indices"
+        empty_idx.mkdir()
+        site_empty = dict(site)
+        site_empty["astrometry"] = dict(site["astrometry"], astrometry_index_dir=str(empty_idx))
+        tmp3 = self.tmp / "sf_retry_empty"
+        tmp3.mkdir()
+        calls_3: list[list[str]] = []
+
+        def fake_empty(cmd, **kwargs):
+            calls_3.append(cmd)
+            return mock.Mock(returncode=0, stdout="Did not solve.", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_empty):
+            with self.assertRaises(RuntimeError):
+                astro_mod._solve_astrometry_local(in_fits, tmp3, site_empty, 0.19, 0.15, 2.0, 291.0, 80.0, 120)
+        self.assertEqual(len(calls_3), 1)
+
     def test_astap_glibc_mismatch_skips_cleanly_without_retrying_z(self):
         in_fits = self.tmp / "stack.fits"
         _write_fits(in_fits, (494, 494), fits.Header({"GAIN": 4.5}))

@@ -88,6 +88,22 @@ def _parse_ra_dec(ra_val: Any, dec_val: Any) -> tuple[float | None, float | None
         return None, None
 
 
+def _header_has_usable_radec(
+    header: Mapping[str, Any] | None,
+    instrument_cfg: Mapping[str, Any],
+) -> bool:
+    """Return True if FITS header contains a parseable finite RA/Dec pair."""
+    if header is None:
+        return False
+    hmap = instrument_cfg.get("header_map") or DEFAULT_HEADER_MAP
+    ra_keys = list(dict.fromkeys(["OBJCTRA", "RA", *hmap.get("ra", ["RA"])]))
+    dec_keys = list(dict.fromkeys(["OBJCTDEC", "DEC", *hmap.get("dec", ["DEC"])]))
+    ra_val = next((header[k] for k in ra_keys if k in header and header[k] is not None), None)
+    dec_val = next((header[k] for k in dec_keys if k in header and header[k] is not None), None)
+    ra, dec = _parse_ra_dec(ra_val, dec_val)
+    return ra is not None and dec is not None
+
+
 def parse_seed_coords(
     run_cfg: Mapping[str, Any],
     instrument_cfg: Mapping[str, Any],
@@ -409,30 +425,59 @@ def _solve_astrometry_local(
     sf_out = tmp_dir / "sf_solved.fits"
     shutil.copy2(input_fits, work_in)
 
-    cmd = build_solve_field_command(
-        solve_field_bin=sf_bin,
-        input_fits=work_in,
-        out_fits=sf_out,
-        tmp_dir=tmp_dir,
-        backend_cfg=cfg_path,
-        scale_arcsec=scale_arcsec,
-        scale_tolerance=scale_tolerance,
-        ra_deg=ra_deg,
-        dec_deg=dec_deg,
-        search_radius_deg=search_radius_deg,
-        timeout_sec=timeout_sec,
-        downsample=downsample,
-        tweak_order=tweak_order,
-        max_objs=max_objs,
-        depth=depth,
-    )
+    import time
+
     sf_env = build_solve_field_env(sf_bin)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 30, env=sf_env)
+    idx_count = len(list(Path(index_dir).glob("index-*.fits")))
+    t0 = time.monotonic()
+
+    def _run_once(radius_deg: float, cpu_budget: int) -> tuple[subprocess.CompletedProcess[str], str]:
+        cmd = build_solve_field_command(
+            solve_field_bin=sf_bin,
+            input_fits=work_in,
+            out_fits=sf_out,
+            tmp_dir=tmp_dir,
+            backend_cfg=cfg_path,
+            scale_arcsec=scale_arcsec,
+            scale_tolerance=scale_tolerance,
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            search_radius_deg=radius_deg,
+            timeout_sec=cpu_budget,
+            downsample=downsample,
+            tweak_order=tweak_order,
+            max_objs=max_objs,
+            depth=depth,
+        )
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=cpu_budget + 30, env=sf_env)
+        comb = ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
+        return p, comb
+
+    eff_radius = float(search_radius_deg)
+    proc, combined = _run_once(eff_radius, int(timeout_sec))
+
+    # Single wider-radius retry (5.0 deg) on clean "Did not solve" when budget remains
+    if (
+        (proc.returncode != 0 or not sf_out.is_file())
+        and ra_deg is not None
+        and dec_deg is not None
+        and eff_radius <= 2.0
+        and idx_count > 0
+        and "Did not solve" in combined
+        and "CPU time limit reached" not in combined
+    ):
+        rem_sec = int(timeout_sec - (time.monotonic() - t0))
+        if rem_sec >= 15:
+            eff_radius = 5.0
+            print(
+                f"[Stage 4] INFO: solve-field did not solve within {search_radius_deg:.1f} deg; "
+                f"retrying once with wider {eff_radius:.1f} deg radius (remaining cpulimit={rem_sec}s)..."
+            )
+            proc, combined = _run_once(eff_radius, rem_sec)
+
     if proc.returncode != 0 or not sf_out.is_file():
-        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
         detail = combined[-400:]
         hints: list[str] = []
-        idx_count = len(list(Path(index_dir).glob("index-*.fits")))
         if idx_count == 0:
             hints.append(f"0 index-*.fits files in {index_dir}")
         else:
@@ -440,7 +485,7 @@ def _solve_astrometry_local(
         m_src = re.search(r"found\s+(\d+)\s+sources", combined)
         if m_src:
             hints.append(f"sources={m_src.group(1)}")
-        hints.append(f"radius={search_radius_deg:.2f}deg")
+        hints.append(f"radius={eff_radius:.2f}deg")
         if scale_arcsec is not None and scale_arcsec > 0:
             low = float(scale_arcsec) * (1.0 - float(scale_tolerance))
             high = float(scale_arcsec) * (1.0 + float(scale_tolerance))
@@ -590,6 +635,11 @@ def plate_solve_image(
 
     scale_as, fov_deg = compute_scale_and_fov(in_shape, instrument_cfg)
     ra_seed, dec_seed, seed_src = parse_seed_coords(run_cfg, instrument_cfg, in_hdr)
+    if seed_src == "target_config" and not _header_has_usable_radec(in_hdr, instrument_cfg):
+        print(
+            "[Stage 4] WARNING: FITS header has no usable RA/Dec coordinates; "
+            "relying solely on run_config.yaml target seed."
+        )
 
     # Skip solving if input already has valid celestial WCS (unless force=True)
     if not force:
