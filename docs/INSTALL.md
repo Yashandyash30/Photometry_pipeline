@@ -88,10 +88,10 @@ ls scripts/install.sh scripts/download_catalogs.py envs/environment.yml
 ## Step 2: Run the Rootless Installer (`scripts/install.sh`)
 
 Running `scripts/install.sh` satisfies four `photpipe doctor` checks automatically:
-1. Creates or updates `astro_photometry` from `envs/environment.yml` and runs `pip install --no-deps -e .`.
+1. Creates or updates `astro_photometry` from `envs/environment.yml` and installs `photpipe` editable via the environment's own `"$ENV_PREFIX/bin/python" -m pip install --no-deps -e .` (isolated from host `pip.conf`, `PYTHONPATH`, and system Python, so PEP 668 distros such as CachyOS/Arch, Ubuntu 24.04+, Debian 12+, Fedora, and immutable Linux never hit `externally-managed-environment` errors and never need `sudo` or `--break-system-packages`).
 2. Installs headless `astap_cli` into `~/.local/bin/astap_cli` on `x86_64` Linux (unless `--skip-astap` is passed or `astap` is already present).
 3. Writes or merges `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` (eliminating the `machine/site.yaml` fallback `WARN` while preserving any existing custom keys).
-4. With `--with-autophot`, also creates or updates the isolated `autophot` (Stage `5b`) environment.
+4. With `--with-autophot`, also creates or updates the isolated `autophot` (Stage `5b`) environment and installs `Astro-Sean/autophot`, `sfft==1.7.3`, and `sip_tpv==1.1` via that environment's isolated `python -m pip`.
 
 Preview first with `--dry-run`, then run the installer (safe to re-run; existing environments are updated in place):
 
@@ -108,11 +108,17 @@ bash scripts/install.sh
 
 ### Manual Conda fallback
 
+Always invoke `python -m pip` inside the Conda environment (never bare `pip`, which can resolve to system `/usr/bin/pip` on PEP 668 distros):
+
 ```bash
 conda env create -f envs/environment.yml
-conda activate astro_photometry
-pip install --no-deps -e .
-conda env create -f envs/environment-autophot.yml   # optional (Stage 5b)
+conda run -n astro_photometry python -m pip install --no-deps -e .
+
+# Optional (Stage 5b AutoPhOT): install Astro-Sean/autophot from GitHub tarball (PyPI `autophot` is unrelated)
+conda env create -f envs/environment-autophot.yml
+conda run -n autophot python -m pip install \
+  "https://github.com/Astro-Sean/autophot/archive/f3b8eaae64ca9f5dfc13014e510365d5446c04ea.tar.gz" \
+  "sfft==1.7.3" "sip_tpv==1.1"
 ```
 
 **Verify:**
@@ -382,7 +388,7 @@ Key environment-variable overrides: `PHOTPIPE_CONDA_EXE`, `PHOTPIPE_ASTRO_PYTHON
 ```bash
 # Update code & editable package
 cd Photometry_pipeline && git pull
-conda activate astro_photometry && pip install --no-deps -e .
+conda run -n astro_photometry python -m pip install --no-deps -e .
 
 # Run full unit test suite (and sync notebooks after editing stages/stage*.py)
 python -m unittest discover -s tests -v
@@ -406,7 +412,8 @@ distrobox rm --force photpipe-daophot     # if created
 | `solve-field + indices` shows partial count (e.g. `indices=18`) | Interrupted full catalog download | Check `python scripts/download_catalogs.py --status --fov-arcmin 10` and resume with `--profile astrometry-only --fov-arcmin 10` |
 | `machine/site.yaml` shows `WARN` (fallback) or `astap_cli` missing | Skipped `scripts/install.sh` | Run `bash scripts/install.sh` (safe to re-run; writes `~/.config/photpipe/machine.yaml` and `~/.local/bin/astap_cli`) |
 | `photpipe: command not found` | `~/.local/bin/photpipe` missing or `~/.local/bin` not on `PATH` | Re-run `bash scripts/install.sh` (creates `~/.local/bin/photpipe`), add `~/.local/bin` to `PATH` (Step 3), or run `conda activate astro_photometry` |
-| `externally-managed-environment` (PEP 668) on Ubuntu 24.04+ | Used system `/usr/bin/python3` `pip` | Install via `bash scripts/install.sh` inside Conda |
+| `error: externally-managed-environment` (PEP 668 on CachyOS/Arch, Ubuntu 24.04+, Debian 12+, Fedora) | System `/usr/bin/pip` was picked up instead of the Conda env's `python -m pip` | Run `bash scripts/install.sh` (or `conda run -n astro_photometry python -m pip ...`); never use `sudo pip` or `--break-system-packages` |
+| `Could not find an activated virtualenv (required)` | Global `PIP_REQUIRE_VIRTUALENV=1` or `~/.config/pip/pip.conf` leaked into Conda `pip` | Use `bash scripts/install.sh` (isolates `PIP_REQUIRE_VIRTUALENV=0 PIP_USER=0 PIP_CONFIG_FILE=/dev/null`), or prefix manual calls with `PIP_REQUIRE_VIRTUALENV=0 PIP_CONFIG_FILE=/dev/null` |
 | Distrobox fails on Ubuntu 24.04+ or `subuid=MISSING` | AppArmor `apparmor_restrict_unprivileged_userns=1` or missing `/etc/subuid` | Configure `/etc/subuid` (`usermod --add-subuids`), enable rootless Podman AppArmor profile, or use `--backend apptainer` |
 | `libg2c.so.0`, `libncurses.so.5`, `ld-linux.so.2`, or `exec format error` | Missing 32-bit `i386` runtime or ARM host | On `x86_64`, run `bash scripts/setup_daophot.sh --dao2-zip <path>`; on `aarch64`, use Stage `5b` (AutoPhOT) |
 | `preproc.backend='pyraf'` fails | PyRAF not installed | Pass `--preproc-backend python` or set `preproc.backend: auto` |

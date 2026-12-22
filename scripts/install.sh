@@ -1,12 +1,71 @@
 #!/usr/bin/env bash
 # Rootless cross-Linux bootstrap installer for photpipe (Core + Pre-photometry + optional AutoPhOT 5b).
-# Uses micromamba / mamba / conda (never touches system Python -> safe on Ubuntu 24.04 PEP 668 & HPC).
+# Uses micromamba / mamba / conda and isolated `<env>/bin/python -m pip` (never touches system Python -> safe on PEP 668 distros & HPC).
 set -euo pipefail
+
+# Verified Astro-Sean/autophot source tarball (v1.5.16 on master; PyPI `autophot` is an unrelated package)
+AUTOPHOT_TARBALL_URL="https://github.com/Astro-Sean/autophot/archive/f3b8eaae64ca9f5dfc13014e510365d5446c04ea.tar.gz"
 
 WITH_AUTOPHOT=0
 DRY_RUN=0
 SKIP_ASTAP=0
 NO_GLOBAL_SHIM=0
+
+resolve_env_python() {
+  local env_name="$1"
+  local py_path=""
+  if [[ -n "${CONDA_BIN:-}" ]]; then
+    py_path="$("$CONDA_BIN" run -n "$env_name" python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).resolve())' 2>/dev/null || true)"
+    if [[ -z "$py_path" || ! -x "$py_path" ]]; then
+      local prefix
+      prefix="$("$CONDA_BIN" env list 2>/dev/null | awk -v n="$env_name" '$1==n {print $NF; exit}' || true)"
+      if [[ -n "$prefix" && -x "$prefix/bin/python" ]]; then
+        py_path="$prefix/bin/python"
+      fi
+    fi
+  fi
+  if [[ -n "$py_path" ]]; then
+    echo "$py_path"
+  else
+    echo "<env:${env_name}>/bin/python"
+  fi
+}
+
+run_env_pip() {
+  local env_python="$1"
+  shift
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    echo "[dry-run] env -u PYTHONPATH -u PYTHONUSERBASE PYTHONNOUSERSITE=1 PIP_REQUIRE_VIRTUALENV=0 PIP_USER=0 PIP_CONFIG_FILE=/dev/null $env_python -m pip $*"
+    return 0
+  fi
+
+  case "$env_python" in
+    /usr/bin/*|/bin/*|/usr/local/bin/*)
+      echo "ERROR: Refusing to run pip with system Python ($env_python). Expected a Conda/Mamba environment interpreter." >&2
+      return 1
+      ;;
+  esac
+  if [[ ! -x "$env_python" ]]; then
+    echo "ERROR: Environment Python interpreter is not executable: $env_python" >&2
+    return 1
+  fi
+  if ! env -u PYTHONPATH -u PYTHONUSERBASE PYTHONNOUSERSITE=1 "$env_python" -c "import pip" >/dev/null 2>&1; then
+    echo "ERROR: pip is missing inside environment interpreter: $env_python" >&2
+    echo "Install pip into that environment first (e.g. 'conda install -n <env> -c conda-forge pip') rather than using system pip." >&2
+    return 1
+  fi
+
+  env -u PYTHONPATH -u PYTHONUSERBASE \
+    PYTHONNOUSERSITE=1 \
+    PIP_REQUIRE_VIRTUALENV=0 \
+    PIP_USER=0 \
+    PIP_CONFIG_FILE=/dev/null \
+    "$env_python" -m pip "$@"
+}
+
+if [[ "${PHOTPIPE_INSTALL_SOURCE_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -78,7 +137,8 @@ else
   run_cmd "$CONDA_BIN" env create -f "$CORE_ENV_YML"
 fi
 echo "      Installing photpipe in editable mode (--no-deps) into astro_photometry..."
-run_cmd "$CONDA_BIN" run -n astro_photometry python -m pip install --no-deps -e "$REPO_ROOT"
+CORE_PYTHON="$(resolve_env_python astro_photometry)"
+run_env_pip "$CORE_PYTHON" install --no-deps -e "$REPO_ROOT"
 
 # 3. Optional isolated AutoPhOT (Stage 5b) environment
 if [[ "$WITH_AUTOPHOT" -eq 1 ]]; then
@@ -89,6 +149,9 @@ if [[ "$WITH_AUTOPHOT" -eq 1 ]]; then
   else
     run_cmd "$CONDA_BIN" env create -f "$AP_ENV_YML"
   fi
+  echo "      Installing Astro-Sean/autophot, sfft, and sip_tpv into autophot via isolated env python -m pip..."
+  AUTOPHOT_PYTHON="$(resolve_env_python autophot)"
+  run_env_pip "$AUTOPHOT_PYTHON" install "$AUTOPHOT_TARBALL_URL" "sfft==1.7.3" "sip_tpv==1.1"
 else
   echo "[3/4] Skipping optional AutoPhOT env (re-run with --with-autophot to install)."
 fi

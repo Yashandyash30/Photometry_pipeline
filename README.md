@@ -49,7 +49,7 @@ cd Photometry_pipeline
 
 ### Step 2: Install Core + Pre-photometry (+ optional AutoPhOT)
 
-`scripts/install.sh` uses `micromamba`, `mamba`, or `conda` exclusively, requires no `sudo`, and avoids Ubuntu 24.04 PEP 668 system-Python errors.
+`scripts/install.sh` uses `micromamba`, `mamba`, or `conda` and isolated `<env>/bin/python -m pip` exclusively, requires no `sudo`, and avoids PEP 668 `externally-managed-environment` errors across CachyOS/Arch, Ubuntu 24.04+, Debian 12+, Fedora, and HPC.
 
 ```bash
 # Preview planned commands without changing anything

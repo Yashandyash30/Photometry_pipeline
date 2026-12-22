@@ -156,17 +156,21 @@ class TestRuntimeResolver(unittest.TestCase):
         for rel in ("envs/environment.yml", "envs/environment-autophot.yml"):
             p = repo / rel
             self.assertTrue(p.is_file(), f"Missing {rel}")
-            data = yaml.safe_load(p.read_text(encoding="utf-8"))
+            raw_text = p.read_text(encoding="utf-8")
+            data = yaml.safe_load(raw_text)
             self.assertIsInstance(data, dict)
             self.assertIn("dependencies", data)
             self.assertIn("conda-forge", data.get("channels", []))
-            for dep in data["dependencies"]:
-                if isinstance(dep, dict) and "pip" in dep:
-                    for req in dep["pip"] or []:
-                        self.assertFalse(
-                            str(req).strip().startswith("-"),
-                            f"{rel} has CLI flag under pip: ({req!r}); libmamba rejects pip CLI flags",
-                        )
+            deps = data["dependencies"]
+            self.assertIn("pip", deps, f"{rel} must list 'pip' under conda dependencies")
+            for dep in deps:
+                self.assertFalse(
+                    isinstance(dep, dict) and "pip" in dep,
+                    f"{rel} must not contain a pip: section (use isolated run_env_pip in scripts/install.sh)",
+                )
+        ap_raw = (repo / "envs/environment-autophot.yml").read_text(encoding="utf-8")
+        self.assertIn("setuptools<81", ap_raw)
+        self.assertNotIn("autophot==1.5.14", ap_raw)
 
     def test_download_catalogs_dry_run_fov_selection(self):
         script = rt.REPO_ROOT / "scripts" / "download_catalogs.py"
@@ -280,6 +284,120 @@ class TestRuntimeResolver(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("lacks '# photpipe global launcher' marker; skipping", proc.stderr)
         self.assertIn("custom-user-script", custom_shim.read_text(encoding="utf-8"))
+
+    def test_install_sh_pip_isolation_and_dry_run_autophot(self):
+        import re
+
+        install_sh = rt.REPO_ROOT / "scripts" / "install.sh"
+        txt = install_sh.read_text(encoding="utf-8")
+        self.assertNotIn("--break-system-packages", txt)
+        self.assertNotIn("sudo pip", txt)
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("echo "):
+                continue
+            self.assertIsNone(
+                re.search(r"(^|[;&|]\s*)(pip|pip3)\s", stripped),
+                f"scripts/install.sh:{lineno} invokes bare pip/pip3: {line!r}",
+            )
+
+        # Syntax check shell scripts
+        for sh_name in ("install.sh", "setup_daophot.sh"):
+            chk = subprocess.run(
+                ["bash", "-n", str(rt.REPO_ROOT / "scripts" / sh_name)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Hermetic run_env_pip isolation test against poisoned pip.conf + env vars
+        poison_cfg = self.root / "poison_pip.conf"
+        poison_cfg.write_text("[global]\nrequire-virtualenv = true\nuser = true\n", encoding="utf-8")
+        fake_py = self.root / "fake_conda_env" / "bin" / "python"
+        fake_py.parent.mkdir(parents=True, exist_ok=True)
+        fake_py.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == \"-c\" && \"$2\" == \"import pip\" ]]; then exit 0; fi\n"
+            "echo \"ARGS=$*\"\n"
+            "echo \"PIP_REQUIRE_VIRTUALENV=${PIP_REQUIRE_VIRTUALENV:-UNSET}\"\n"
+            "echo \"PIP_USER=${PIP_USER:-UNSET}\"\n"
+            "echo \"PIP_CONFIG_FILE=${PIP_CONFIG_FILE:-UNSET}\"\n"
+            "echo \"PYTHONNOUSERSITE=${PYTHONNOUSERSITE:-UNSET}\"\n"
+            "echo \"PYTHONPATH=${PYTHONPATH:-UNSET}\"\n"
+            "echo \"PYTHONUSERBASE=${PYTHONUSERBASE:-UNSET}\"\n"
+            "echo \"pip 24.0 (mock)\"\n",
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+        poison_env = dict(os.environ)
+        poison_env.update({
+            "PHOTPIPE_INSTALL_SOURCE_ONLY": "1",
+            "PIP_CONFIG_FILE": str(poison_cfg),
+            "PIP_REQUIRE_VIRTUALENV": "1",
+            "PIP_USER": "1",
+            "PYTHONPATH": "/tmp/poison_photpipe_path",
+            "PYTHONUSERBASE": "/tmp/poison_userbase",
+        })
+        iso_proc = subprocess.run(
+            ["bash", "-c", f'source "{install_sh}" && run_env_pip "{fake_py}" --version'],
+            env=poison_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(iso_proc.returncode, 0, iso_proc.stderr)
+        self.assertIn("ARGS=-m pip --version", iso_proc.stdout)
+        self.assertIn("PIP_REQUIRE_VIRTUALENV=0", iso_proc.stdout)
+        self.assertIn("PIP_USER=0", iso_proc.stdout)
+        self.assertIn("PIP_CONFIG_FILE=/dev/null", iso_proc.stdout)
+        self.assertIn("PYTHONNOUSERSITE=1", iso_proc.stdout)
+        self.assertIn("PYTHONPATH=UNSET", iso_proc.stdout)
+        self.assertIn("PYTHONUSERBASE=UNSET", iso_proc.stdout)
+
+        # Missing-pip guard must fail cleanly with actionable message (never fall back to system pip)
+        no_pip_py = self.root / "no_pip_env" / "bin" / "python"
+        no_pip_py.parent.mkdir(parents=True, exist_ok=True)
+        no_pip_py.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        no_pip_py.chmod(0o755)
+        nopip_proc = subprocess.run(
+            ["bash", "-c", f'source "{install_sh}" && run_env_pip "{no_pip_py}" --version'],
+            env=poison_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(nopip_proc.returncode, 0)
+        self.assertIn("pip is missing", nopip_proc.stderr)
+
+        # System Python path must be rejected by run_env_pip
+        sys_proc = subprocess.run(
+            ["bash", "-c", f'source "{install_sh}" && run_env_pip /usr/bin/python3 --version'],
+            env=poison_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(sys_proc.returncode, 0)
+        self.assertIn("system Python", sys_proc.stderr)
+
+        # Dry-run with --with-autophot from /tmp prints verified GitHub tarball URL + sfft + sip_tpv
+        dry_proc = subprocess.run(
+            ["bash", str(install_sh), "--with-autophot", "--dry-run"],
+            cwd="/tmp",
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
+        self.assertIn("https://github.com/Astro-Sean/autophot/archive/", dry_proc.stdout)
+        self.assertIn("sfft==1.7.3", dry_proc.stdout)
+        self.assertIn("sip_tpv==1.1", dry_proc.stdout)
+        self.assertIn("PIP_CONFIG_FILE=/dev/null", dry_proc.stdout)
 
 
 if __name__ == "__main__":
