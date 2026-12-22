@@ -62,7 +62,7 @@ bash scripts/install.sh --with-autophot
 bash scripts/install.sh
 ```
 
-Pass `--skip-astap` if you already have `astap` or `astap_cli` installed. The installer merges detected paths into `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` without overwriting existing custom keys.
+Pass `--skip-astap` if you already have `astap` or `astap_cli` installed, or `--no-global-shim` to skip creating `~/.local/bin/photpipe`. By default, `install.sh` installs a rootless global launcher at `~/.local/bin/photpipe` so you can run `photpipe` from any directory without `conda activate` (see [docs/INSTALL.md](docs/INSTALL.md) for `PATH` setup in Fish, Bash, or Zsh). It also merges detected paths into `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` without overwriting existing custom keys.
 
 ### Step 3: Download astrometry catalogs
 

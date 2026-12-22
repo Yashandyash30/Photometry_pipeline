@@ -123,32 +123,57 @@ ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe/machine.yaml" "$HOME/.local/b
 
 ---
 
-## Step 3: Activate the Environment
+## Step 3: Make `photpipe` Globally Callable (No `conda activate` Needed)
 
-Activate `astro_photometry` (no manual symlinks needed):
+By default, `photpipe` is installed inside `envs/astro_photometry/bin/` so its packages stay isolated from system Python (avoiding Ubuntu 24.04 PEP 668 errors and requiring no `sudo`). To save you from activating the Conda environment every time, `scripts/install.sh` automatically creates a rootless launcher at `~/.local/bin/photpipe` (pass `--no-global-shim` to skip it if you prefer activating manually).
+
+### Ensure `~/.local/bin` is on your `PATH`
+
+If `photpipe` is not found in a new terminal, add `~/.local/bin` to your shell `PATH` once:
+
+```bash
+# Fish
+fish_add_path ~/.local/bin
+
+# Bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+
+# Zsh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+```
+
+### Manual launcher creation (if you installed manually via `envs/environment.yml` or used `--no-global-shim`)
+
+```bash
+ENV_BIN="$(conda run -n astro_photometry python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).resolve().parent)')"
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/photpipe" <<EOF
+#!/usr/bin/env bash
+# photpipe global launcher
+export PATH="$ENV_BIN:\$PATH"
+exec "$ENV_BIN/photpipe" "\$@"
+EOF
+chmod +x "$HOME/.local/bin/photpipe"
+```
+
+*(Optional multi-user single machine: `sudo ln -sf ~/.local/bin/photpipe /usr/local/bin/photpipe`.)*
+
+### Verify (in a new terminal without activating `astro_photometry`)
+
+```bash
+which photpipe
+photpipe --help
+```
+
+### Activating the environment for repo scripts or notebooks
+
+You still only need `conda activate astro_photometry` (or `mamba run -n astro_photometry ...`) when running standalone repository scripts like `scripts/download_catalogs.py` or Jupyter notebooks:
 
 ```bash
 conda activate astro_photometry   # or: mamba activate astro_photometry / micromamba activate astro_photometry
 ```
 
-If activation fails in a fresh Fish, Zsh, or Bash shell (`CondaError: Run 'conda init'`), initialize your shell once and open a new terminal:
-
-```bash
-conda init bash        # or: conda init zsh / conda init fish
-# For Micromamba or Mamba: mamba shell init --shell fish
-```
-
-Or run any command without touching your shell config:
-
-```bash
-mamba run -n astro_photometry photpipe doctor   # or: conda run / micromamba run
-```
-
-**Verify:**
-
-```bash
-which photpipe
-```
+If activation fails in a fresh Fish, Zsh, or Bash shell (`CondaError: Run 'conda init'`), initialize your shell once (`conda init bash`, `conda init zsh`, or `conda init fish`, or `mamba shell init --shell fish`) and open a new terminal, or use `mamba run -n astro_photometry ...`.
 
 ---
 
@@ -366,7 +391,7 @@ jupytext --sync stages/stage*.py
 # Uninstall
 conda env remove -n astro_photometry
 conda env remove -n autophot              # if installed
-rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe" "${XDG_DATA_HOME:-$HOME/.local/share}/photpipe" "$HOME/.local/bin/astap_cli"
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe" "${XDG_DATA_HOME:-$HOME/.local/share}/photpipe" "$HOME/.local/bin/astap_cli" "$HOME/.local/bin/photpipe"
 distrobox rm --force photpipe-daophot     # if created
 ```
 
@@ -380,7 +405,7 @@ distrobox rm --force photpipe-daophot     # if created
 | `CondaError: Run 'conda init' before 'conda activate'` | Fresh Bash/Zsh/Fish shell not initialized | Run `conda init fish` (or `bash`/`zsh`) and open a new terminal, or use `mamba run -n astro_photometry photpipe doctor` |
 | `solve-field + indices` shows partial count (e.g. `indices=18`) | Interrupted full catalog download | Check `python scripts/download_catalogs.py --status --fov-arcmin 10` and resume with `--profile astrometry-only --fov-arcmin 10` |
 | `machine/site.yaml` shows `WARN` (fallback) or `astap_cli` missing | Skipped `scripts/install.sh` | Run `bash scripts/install.sh` (safe to re-run; writes `~/.config/photpipe/machine.yaml` and `~/.local/bin/astap_cli`) |
-| `photpipe: command not found` | Core env not active | Run `conda activate astro_photometry` |
+| `photpipe: command not found` | `~/.local/bin/photpipe` missing or `~/.local/bin` not on `PATH` | Re-run `bash scripts/install.sh` (creates `~/.local/bin/photpipe`), add `~/.local/bin` to `PATH` (Step 3), or run `conda activate astro_photometry` |
 | `externally-managed-environment` (PEP 668) on Ubuntu 24.04+ | Used system `/usr/bin/python3` `pip` | Install via `bash scripts/install.sh` inside Conda |
 | Distrobox fails on Ubuntu 24.04+ or `subuid=MISSING` | AppArmor `apparmor_restrict_unprivileged_userns=1` or missing `/etc/subuid` | Configure `/etc/subuid` (`usermod --add-subuids`), enable rootless Podman AppArmor profile, or use `--backend apptainer` |
 | `libg2c.so.0`, `libncurses.so.5`, `ld-linux.so.2`, or `exec format error` | Missing 32-bit `i386` runtime or ARM host | On `x86_64`, run `bash scripts/setup_daophot.sh --dao2-zip <path>`; on `aarch64`, use Stage `5b` (AutoPhOT) |

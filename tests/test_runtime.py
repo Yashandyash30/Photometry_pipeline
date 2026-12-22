@@ -248,6 +248,38 @@ class TestRuntimeResolver(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("configure-astrometry-key", proc.stdout)
+        self.assertIn("Install global launcher", proc.stdout)
+
+        # --no-global-shim skips launcher creation
+        proc_no_shim = subprocess.run(
+            ["bash", str(rt.REPO_ROOT / "scripts" / "install.sh"), "--dry-run", "--no-global-shim"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc_no_shim.returncode, 0, proc_no_shim.stderr)
+        self.assertIn("Skipping global launcher (--no-global-shim)", proc_no_shim.stdout)
+
+    def test_install_sh_does_not_overwrite_unrelated_local_bin_photpipe(self):
+        fake_home = self.root / "fake_home"
+        custom_shim = fake_home / ".local" / "bin" / "photpipe"
+        custom_shim.parent.mkdir(parents=True)
+        custom_shim.write_text("#!/bin/sh\necho custom-user-script\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        proc = subprocess.run(
+            ["bash", str(rt.REPO_ROOT / "scripts" / "install.sh"), "--dry-run"],
+            stdin=subprocess.DEVNULL,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("lacks '# photpipe global launcher' marker; skipping", proc.stderr)
+        self.assertIn("custom-user-script", custom_shim.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

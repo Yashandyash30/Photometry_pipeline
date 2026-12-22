@@ -6,19 +6,22 @@ set -euo pipefail
 WITH_AUTOPHOT=0
 DRY_RUN=0
 SKIP_ASTAP=0
+NO_GLOBAL_SHIM=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --with-autophot) WITH_AUTOPHOT=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --skip-astap) SKIP_ASTAP=1; shift ;;
+    --no-global-shim) NO_GLOBAL_SHIM=1; shift ;;
     -h|--help)
       cat <<'EOF'
-Usage: bash scripts/install.sh [--with-autophot] [--skip-astap] [--dry-run]
+Usage: bash scripts/install.sh [--with-autophot] [--skip-astap] [--no-global-shim] [--dry-run]
 
 Options:
   --with-autophot   Also create/update the isolated `autophot` (Stage 5b) environment.
   --skip-astap      Skip downloading astap_cli into ~/.local/bin/astap_cli.
+  --no-global-shim  Skip creating the global ~/.local/bin/photpipe launcher.
   --dry-run         Print planned commands without modifying environments or files.
 EOF
       exit 0
@@ -152,11 +155,13 @@ fi
 
 # 5. Write/merge ~/.config/photpipe/machine.yaml (preserving existing pyraf/daophot/custom keys)
 echo "Updating machine config: $MACHINE_CFG"
+ENV_BIN=""
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Merge detected env/binary paths into $MACHINE_CFG"
+  ENV_BIN="$("$CONDA_BIN" run -n astro_photometry python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).resolve().parent)' 2>/dev/null || echo "<astro_photometry>/bin")"
 else
   mkdir -p "$(dirname "$MACHINE_CFG")"
-  "$CONDA_BIN" run -n astro_photometry python - "$MACHINE_CFG" "$CONDA_BIN" "$XDG_DATA" <<'PYEOF'
+  ENV_BIN="$("$CONDA_BIN" run -n astro_photometry python - "$MACHINE_CFG" "$CONDA_BIN" "$XDG_DATA" <<'PYEOF'
 import shutil, sys
 from pathlib import Path
 import yaml
@@ -202,9 +207,53 @@ if not astro.get("astrometry_index_dir"):
             break
 
 cfg_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
-print(f"Wrote {cfg_path}")
+print(Path(sys.executable).resolve().parent)
 PYEOF
+)"
+  echo "      Wrote $MACHINE_CFG"
 fi
+
+# 6. Install rootless global launcher (~/.local/bin/photpipe)
+install_global_shim() {
+  local shim_path="$LOCAL_BIN/photpipe"
+  if [[ "$NO_GLOBAL_SHIM" -eq 1 ]]; then
+    echo "Skipping global launcher (--no-global-shim)."
+    return 0
+  fi
+
+  # Safety guard: never clobber an unrelated user file at ~/.local/bin/photpipe
+  if [[ -L "$shim_path" ]]; then
+    local link_target
+    link_target="$(readlink "$shim_path" 2>/dev/null || true)"
+    if [[ "$link_target" != */photpipe ]]; then
+      echo "[WARN] $shim_path is a symlink to '$link_target' (not photpipe); skipping global launcher." >&2
+      return 0
+    fi
+  elif [[ -e "$shim_path" ]]; then
+    if ! grep -q '^# photpipe global launcher$' "$shim_path" 2>/dev/null; then
+      echo "[WARN] Existing file at $shim_path lacks '# photpipe global launcher' marker; skipping to avoid overwriting." >&2
+      return 0
+    fi
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] Install global launcher $shim_path -> $ENV_BIN/photpipe"
+    return 0
+  fi
+
+  mkdir -p "$LOCAL_BIN"
+  rm -f "$shim_path"
+  cat > "$shim_path" <<EOF
+#!/usr/bin/env bash
+# photpipe global launcher
+export PATH="$ENV_BIN:\$PATH"
+exec "$ENV_BIN/photpipe" "\$@"
+EOF
+  chmod +x "$shim_path"
+  echo "Installed global launcher: $shim_path -> $ENV_BIN/photpipe"
+}
+
+install_global_shim
 
 USER_SHELL="$(basename "${SHELL:-bash}")"
 case "$USER_SHELL" in
@@ -225,7 +274,20 @@ fi
 
 echo ""
 echo "Done! Next steps (detected shell: $USER_SHELL):"
-echo "  1. Activate the environment:  $ACTIVATE_CMD"
+if [[ "$NO_GLOBAL_SHIM" -eq 0 ]]; then
+  echo "  0. Global command:            photpipe is callable from any directory via $LOCAL_BIN/photpipe (no conda activate needed)."
+  if [[ ":$PATH:" != *":$LOCAL_BIN:"* ]]; then
+    echo "     NOTE: $LOCAL_BIN is not currently in your PATH. Add it once for $USER_SHELL:"
+    if [[ "$USER_SHELL" == "fish" ]]; then
+      echo "       fish_add_path ~/.local/bin"
+    elif [[ "$USER_SHELL" == "zsh" ]]; then
+      echo "       echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+    else
+      echo "       echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+    fi
+  fi
+fi
+echo "  1. (For repo scripts/notebooks) Activate env: $ACTIVATE_CMD"
 echo "     (If activation fails in $USER_SHELL, initialize once: $INIT_CMD, then open a new terminal)"
 echo "     (Zero-shell-change alternative: $CONDA_NAME run -n astro_photometry photpipe doctor)"
 echo "  2. Download star catalogs:"
