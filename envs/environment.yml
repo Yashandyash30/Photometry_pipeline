@@ -22,5 +22,3 @@ dependencies:
   - tk
   # Local plate solver (Astrometry.net solve-field)
   - astrometry>=0.97
-  - pip:
-      - --no-deps -e ..

@@ -160,6 +160,13 @@ class TestRuntimeResolver(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertIn("dependencies", data)
             self.assertIn("conda-forge", data.get("channels", []))
+            for dep in data["dependencies"]:
+                if isinstance(dep, dict) and "pip" in dep:
+                    for req in dep["pip"] or []:
+                        self.assertFalse(
+                            str(req).strip().startswith("-"),
+                            f"{rel} has CLI flag under pip: ({req!r}); libmamba rejects pip CLI flags",
+                        )
 
     def test_download_catalogs_dry_run_fov_selection(self):
         script = rt.REPO_ROOT / "scripts" / "download_catalogs.py"

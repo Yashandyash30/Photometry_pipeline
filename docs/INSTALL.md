@@ -112,6 +112,8 @@ If you prefer creating environments directly without the shell wrapper:
 
 ```bash
 conda env create -f envs/environment.yml
+conda activate astro_photometry
+pip install --no-deps -e .
 conda env create -f envs/environment-autophot.yml   # optional (Stage 5b)
 ```
 

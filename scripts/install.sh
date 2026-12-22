@@ -67,6 +67,8 @@ if "$CONDA_BIN" env list 2>/dev/null | grep -qE '(^|[[:space:]])astro_photometry
 else
   run_cmd "$CONDA_BIN" env create -f "$CORE_ENV_YML"
 fi
+echo "      Installing photpipe in editable mode (--no-deps) into astro_photometry..."
+run_cmd "$CONDA_BIN" run -n astro_photometry python -m pip install --no-deps -e "$REPO_ROOT"
 
 # 3. Optional isolated AutoPhOT (Stage 5b) environment
 if [[ "$WITH_AUTOPHOT" -eq 1 ]]; then
