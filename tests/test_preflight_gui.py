@@ -190,6 +190,19 @@ class TestPreflightGuiAndDocs(unittest.TestCase):
                 act_can, _, _ = run_mod.run_preflight_review(rcfg, band="r", phase="prephotometry", cfg_path=cfg_p)
             self.assertEqual(act_can, "cancel")
 
+    def test_parse_widget_value_preserves_underscored_target_name(self):
+        v1 = gui_mod._parse_widget_value("2023_03_29_30", "2023_03_29_30", "target.name")
+        self.assertIsInstance(v1, str)
+        self.assertEqual(v1, "2023_03_29_30")
+
+        v2 = gui_mod._parse_widget_value("2023_03_29_30", None, "target.name")
+        self.assertIsInstance(v2, str)
+        self.assertEqual(v2, "2023_03_29_30")
+
+        v3 = gui_mod._parse_widget_value("2023_03_29_30", None, "other.key")
+        self.assertIsInstance(v3, str)
+        self.assertEqual(v3, "2023_03_29_30")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1310,16 +1310,32 @@ def _parse_widget_value(raw_str: str, current_val: Any, key: str = "") -> Any:
             return int(s) if key == "photometry.n_combine_override" else float(s)
         except ValueError:
             return None
+    if key in (
+        "target.name",
+        "target.ra",
+        "target.dec",
+        "target.grb_t0",
+        "filter",
+        "work_dir",
+        "raw_dir",
+        "mode",
+        "science_mode",
+        "photometry_engine",
+        "layout",
+    ) or isinstance(current_val, str):
+        return s
     if s.lower() == "true":
         return True
     if s.lower() == "false":
         return False
-    try:
-        if "." in s or "e" in s.lower():
-            return float(s)
-        return int(s)
-    except ValueError:
-        return s
+    if "_" not in s:
+        try:
+            if "." in s or "e" in s.lower():
+                return float(s)
+            return int(s)
+        except ValueError:
+            pass
+    return s
 
 
 def _inspect_fits_header_for_gui(

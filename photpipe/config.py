@@ -670,6 +670,27 @@ def _find_single_wcs_science_fits(
     return candidates
 
 
+def find_stage_fits_fallback(stage_dir: Path, flt: str, suffix: str) -> Path | None:
+    """Fallback glob for stage FITS outputs (e.g. '*_<band>_wcs.fit*' or '*_wcs.fit*')
+    when the on-disk filename stem differs from the current `target.name`.
+    """
+    if not stage_dir.is_dir():
+        return None
+    band_cands = sorted(
+        p for p in stage_dir.glob(f"*_{flt}_{suffix}.fit*")
+        if p.is_file()
+    )
+    if band_cands:
+        return band_cands[0].resolve()
+    any_cands = sorted(
+        p for p in stage_dir.glob(f"*_{suffix}.fit*")
+        if p.is_file()
+    )
+    if len(any_cands) == 1:
+        return any_cands[0].resolve()
+    return None
+
+
 def resolve_stage5_input_image(
     cfg: Mapping[str, Any],
     band: str | None = None,
@@ -721,6 +742,9 @@ def resolve_stage5_input_image(
     checked.append(f"04_astrometry: {wcs_def}")
     if wcs_def.is_file():
         return wcs_def.resolve()
+    wcs_fb = find_stage_fits_fallback(dirs["astrometry"], flt, "wcs")
+    if wcs_fb is not None:
+        return wcs_fb
 
     if inputs_cfg.get("stacked_image"):
         p = Path(str(inputs_cfg["stacked_image"])).expanduser()
@@ -732,6 +756,9 @@ def resolve_stage5_input_image(
     checked.append(f"03_stack: {stk_def}")
     if stk_def.is_file():
         return stk_def.resolve()
+    stk_fb = find_stage_fits_fallback(dirs["stack"], flt, "stack")
+    if stk_fb is not None:
+        return stk_fb
 
     stages_enabled = cfg.get("stages_enabled") or []
     pre_disabled = not any(

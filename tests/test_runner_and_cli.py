@@ -657,6 +657,71 @@ class TestRunnerAndCli(unittest.TestCase):
         self.assertNotIn("RDNOISE", orig_hdr)
         self.assertNotIn("FILTER", orig_hdr)
 
+    def test_autophot_discovers_multiband_sanitized_wcs_stems(self):
+        """Regression: target.name='2023_03_29_30' with on-disk 2023032930_{I,R,V}_wcs.fits."""
+        from unittest import mock
+
+        import numpy as np
+        from astropy.io import fits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "runs" / "2023_03_29_30"
+            expected_paths = {}
+            for band in ("I", "R", "V"):
+                astrom_dir = work_root / band / "04_astrometry"
+                astrom_dir.mkdir(parents=True, exist_ok=True)
+                wcs_p = astrom_dir / f"2023032930_{band}_wcs.fits"
+                hdu = fits.PrimaryHDU(np.ones((24, 24), dtype=np.float32))
+                hdu.header["CTYPE1"] = "RA---TAN"
+                hdu.header["CTYPE2"] = "DEC--TAN"
+                hdu.header["CRVAL1"] = 291.007667
+                hdu.header["CRVAL2"] = 80.009583
+                hdu.header["FILTER"] = band
+                hdu.writeto(wcs_p, overwrite=True)
+                expected_paths[band] = wcs_p.resolve()
+
+            rcfg = cfg_mod.default_run_config("grb")
+            rcfg["work_dir"] = str(work_root)
+            rcfg["target"]["name"] = "2023_03_29_30"
+            rcfg["target"]["ra"] = "19:24:01.84"
+            rcfg["target"]["dec"] = "+80:00:34.5"
+            rcfg["filter"] = "I"
+            rcfg["filters"] = ["I", "R", "V"]
+
+            for band in ("I", "R", "V"):
+                self.assertEqual(
+                    cfg_mod.resolve_stage5_input_image(rcfg, band=band),
+                    expected_paths[band],
+                )
+                band_cfg = dict(rcfg)
+                band_cfg["filter"] = band
+                band_dirs = cfg_mod.resolve_stage_dirs(band_cfg)
+                exists, _, out_p = run_mod.stage_output_status("plate_solve", band_cfg, band_dirs)
+                self.assertTrue(exists)
+                self.assertEqual(Path(out_p).resolve(), expected_paths[band])
+
+            ap_dry = run_mod.prepare_and_run_autophot(
+                run_cfg=rcfg,
+                site_cfg=self.site,
+                filters=["I", "R", "V"],
+                subtract=False,
+                dry_run=True,
+            )
+            self.assertEqual(sorted(ap_dry["wcs_files"]), sorted(expected_paths.values()))
+
+            fake_proc = mock.MagicMock(returncode=0, stdout="", stderr="")
+            with mock.patch("photpipe.runner.subprocess.run", return_value=fake_proc):
+                ap_run = run_mod.prepare_and_run_autophot(
+                    run_cfg=rcfg,
+                    site_cfg=self.site,
+                    filters=["I", "R", "V"],
+                    subtract=False,
+                    dry_run=False,
+                )
+            self.assertEqual(ap_run["returncode"], 0)
+            for band in ("I", "R", "V"):
+                self.assertTrue((ap_run["ap_work"] / f"2023032930_{band}_wcs.fits").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

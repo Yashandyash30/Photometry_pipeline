@@ -22,6 +22,7 @@ from photpipe.config import (
     DEFAULT_STAGE_NAMES,
     REPO_ROOT,
     STAGE_NAMES,
+    find_stage_fits_fallback,
     load_instrument_preset,
     resolve_detector_params,
     resolve_stage5_input_image,
@@ -183,12 +184,22 @@ def stage_output_status(
     if stage_name == "stack":
         in_dir = str(inputs.get("cr_cleaned_dir") or dirs["cosmic_ray"])
         out_file = dirs["stack"] / f"{tname}_{flt}_stack.fits"
-        return out_file.is_file(), in_dir, str(out_file)
+        if out_file.is_file():
+            return True, in_dir, str(out_file)
+        stk_fb = find_stage_fits_fallback(dirs["stack"], flt, "stack")
+        if stk_fb is not None:
+            return True, in_dir, str(stk_fb)
+        return False, in_dir, str(out_file)
 
     if stage_name == "plate_solve":
         in_file = str(inputs.get("stacked_image") or (dirs["stack"] / f"{tname}_{flt}_stack.fits"))
         out_file = dirs["astrometry"] / f"{tname}_{flt}_wcs.fits"
-        return out_file.is_file(), in_file, str(out_file)
+        if out_file.is_file():
+            return True, in_file, str(out_file)
+        wcs_fb = find_stage_fits_fallback(dirs["astrometry"], flt, "wcs")
+        if wcs_fb is not None:
+            return True, in_file, str(wcs_fb)
+        return False, in_file, str(out_file)
 
     if stage_name == "photometry":
         wcs_def = dirs["astrometry"] / f"{tname}_{flt}_wcs.fits"
@@ -511,7 +522,7 @@ def prepare_and_run_autophot(
     if wanted:
         cand_bands = sorted(wanted)
     else:
-        found_bands = {p.parent.parent.name for p in sorted(work_root.glob("*/04_astrometry/*_wcs.fits"))}
+        found_bands = {p.parent.parent.name for p in sorted(work_root.glob("*/04_astrometry/*_wcs.fit*"))}
         cfg_flts = run_cfg.get("filters")
         if isinstance(cfg_flts, list) and cfg_flts:
             found_bands.update(str(f) for f in cfg_flts)
