@@ -316,4 +316,6 @@ print(f"Wrote {cfg_path}")
 PYEOF
 fi
 
-echo "Done! Verify with: photpipe doctor"
+echo "Done! Next steps:"
+echo "  1. Activate core env:  conda activate astro_photometry"
+echo "  2. Verify Stage 5a:    photpipe doctor"

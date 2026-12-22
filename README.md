@@ -1,130 +1,235 @@
-# Photometry Pipeline (`photpipe`)
+# `photpipe`: Unified CCD Optical Photometry Pipeline
 
-Unified CCD optical photometry pipeline spanning raw frame reduction through PSF/Kron photometry and zero-point calibration, runnable from both a hybrid CLI/TUI (`photpipe`) and Jupytext-synced Jupyter notebooks (`stages/*.py` <-> `stages/*.ipynb`).
+`photpipe` reduces raw CCD imaging frames through calibration, cosmic-ray cleaning, alignment, stacking, plate solving, PSF and aperture photometry, and zero-point calibration. You can run it from the terminal (`photpipe` interactive menu or non-interactive CLI flags) or from Jupytext-synced notebooks (`stages/*.ipynb`).
 
-## Pipeline Stages & Dual-Environment Architecture
+Key capabilities:
+- **Stages 1 to 4 (Pre-photometry):** Bias/flat calibration, 3D FITS cube slicing, bad pixel and dust-donut masking, optional night-sky superflat and 2D illumination flattening, L.A.Cosmic cosmic-ray cleaning (`astroscrappy`), `astroalign` registration and stacking, and WCS plate solving (`ASTAP`, local Astrometry.net `solve-field`, reference-image WCS copy, or online Astrometry.net). Stages 1 and 3 use a pure-Python `numpy`/`astropy`/`ccdproc` backend automatically when PyRAF is not installed.
+- **Stage 5a (DAOPHOT II / ALLSTAR) and Stage 5b (AutoPhOT):** Run either photometry engine or both on the same WCS-solved frames. Stage 5a supports `grb`, `resolved_galaxy`, and `unresolved_galaxy` (Kron + Curve of Growth + aperture ZP) modes, gated linear color-term ZP calibration, and empirical blank-sky virtual-PSF upper limits. Stage 5b runs AutoPhOT with optional SFFT template subtraction and fixed-coordinate GRB photometry.
+- **Direct external FITS input:** Skip Stages 1 to 4 and run Stage 5a or 5b directly on any pre-reduced, WCS-calibrated FITS image via `--input-image` or `photometry.input_image`.
+- **Pre-flight GUI and audit reports:** In `semi-auto` mode, a `tkinter` pre-flight inspector shows live FITS header detector values, hover tooltips, and all config keys before running (falling back automatically to a terminal prompt over headless SSH). Every Stage 5 run writes a Markdown reliability audit report (`*_report.md`) with diagnostic plots.
 
-| Stage | Script (`stages/`) | Conda Env | Purpose |
+For deeper platform reference, see [docs/INSTALL.md](docs/INSTALL.md).
+
+---
+
+## Choose Your Setup
+
+| Setup | What It Includes | Requirements | Best For |
 | :--- | :--- | :--- | :--- |
-| **1** | `stage1_preproc.py` | `pyraf` | Edge trimming, 3D cube slicing, MasterBias (shape-matched reuse), MasterFlat, BPM/donut masking, optional superflat & 2D illumination flattening |
-| **2** | `stage2_cosmic_ray.py` | `astro_photometry` | Cosmic-ray removal (`astroscrappy` / L.A.Cosmic) using header/preset gain & read noise |
-| **3** | `stage3_align_stack.py` | `pyraf` | Fractional-crop alignment (`astroalign`) and coaddition (`PyRAF imcombine`) with effective `GAIN`, `RDNOISE`, `NCOMBINE`, `COMBINE`, `FILTER` header propagation |
-| **4** | `stage4_plate_solve.py` | `astro_photometry` | Plate solving (`ASTAP`, local `solve-field`, `ref_image`, online Astrometry.net) with configurable fallback order and `astropy.wcs.WCS` verification gate |
-| **5** | `stage5_daophot.py` | `astro_photometry` + DAOPHOT II / ALLSTAR | PSF photometry (`D0`–`D9`), forced photometry, `u,g,r,i,z,B,V,R,I` filter- & Dec-aware catalog routing, `grb` / `resolved_galaxy` / `unresolved_galaxy` (Kron + CoG + `ZP_ap`) modes |
+| **Standard (Recommended)** | Core CLI + Stages 1 to 4 (pure Python) + Stage 5b (AutoPhOT + SExtractor/SCAMP/SWarp/SFFT) | Miniforge / Micromamba / Conda only. No containers, no `sudo`. | Most users on any Linux distro or HPC cluster |
+| **Optional DAOPHOT II (`5a`)** | Standalone 32-bit (`i386`) `daophot` and `allstar` via `scripts/setup_daophot.sh` | User-supplied `dao2.zip` on `x86_64` Linux (`ubuntu:22.04` Distrobox on Arch/CachyOS/Fedora/Ubuntu 24.04+, native or Distrobox on Ubuntu 22.04, Apptainer `.sif` on HPC, or `--backend adopt` for an existing container) | Users who want DAOPHOT II PSF photometry alongside or instead of AutoPhOT |
+| **Optional Legacy PyRAF** | IRAF `zerocombine`, `flatcombine`, `ccdproc`, `imcombine` in Stages 1 and 3 | Separate `pyraf` Conda env + `preproc.backend: pyraf` | Users reproducing older IRAF runs (not required for normal use) |
 
-## Installation & Site Setup
+---
 
-1. Create/activate your `pyraf` and `astro_photometry` Conda environments (with `PyYAML`, `astropy`, `numpy`, `scipy`, `matplotlib`, `photutils`, `astroscrappy`, `astroquery`, `astroalign`, and `PySide6` or `tkinter` for interactive GUI windows).
-2. Install `photpipe` in editable mode inside `astro_photometry`:
-   ```bash
-   pip install -e .
-   ```
-3. Copy the site template and fill in your local machine paths (`config/site.yaml` is gitignored):
-   ```bash
-   cp config/site.example.yaml config/site.yaml
-   ```
-4. Verify your setup:
-   ```bash
-   photpipe doctor
-   ```
+## Prerequisites
 
-## Instrument Presets
+| Platform | Core + Stages 1 to 4 + AutoPhOT (`5b`) | Optional DAOPHOT II (`5a`, `x86_64` only) |
+| :--- | :--- | :--- |
+| **Ubuntu 22.04 LTS** | `scripts/install.sh` (rootless Conda) | `--backend native` or `--backend distrobox` |
+| **Ubuntu 24.04+** | `scripts/install.sh` (avoids system Python PEP 668) | `--backend distrobox` or `--backend apptainer` (`libncurses5:i386` removed from 24.04 repos) |
+| **Arch / CachyOS** | `scripts/install.sh` (rootless Conda) | `--backend distrobox` (default) |
+| **Fedora / Immutable** | `scripts/install.sh` (rootless Conda) | `--backend distrobox` (default) |
+| **Headless / HPC** | `scripts/install.sh` (rootless Conda, `--mode auto`) | `--backend apptainer` (`.sif` image, no root or Podman needed) |
 
-Presets live in `config/instruments/`:
-- `dot_imager_4k.yaml` (3.6m DOT 4K×4K CCD Imager)
-- `dot_adfosc.yaml` (3.6m DOT ADFOSC Imaging)
-- `dfot_2k.yaml` (1.3m DFOT 2K×2K CCD)
-- `dfot_512.yaml` (1.3m DFOT 512×512 CCD)
-- `custom_template.yaml` (blank template for adding your own telescope/CCD)
+- **Environment manager:** Install [Miniforge](https://github.com/conda-forge/miniforge) or [Micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) first if `conda`, `mamba`, or `micromamba` is not already on your `PATH`.
+- **Disk space for star catalogs:** ASTAP star databases require ~250 MB (`D20`), ~500 MB (`D50`), or ~1.0 GB (`D80`). Astrometry.net index files vary by telescope field of view (~200 MB to ~5 GB) and are stored outside this repository in `~/.local/share/photpipe/`.
+- **Architecture note:** Core `photpipe`, Stages 1 to 4, and AutoPhOT (`5b`) run on `x86_64` and `aarch64`. The pre-compiled `dao2.zip` binaries for Stage 5a are 32-bit x86 (`i386`) and require an `x86_64` Linux host.
 
-> **Note:** Observatory parameters marked `# TODO: verify from observatory docs` should be cross-checked against your instrument's current readout-mode calibration tables before science runs.
+---
 
-## Interactive Mode (`photpipe` / `photpipe run -i`)
+## Step-by-Step Installation
 
-Running bare `photpipe` in a terminal opens an interactive menu to start a new run, classify a raw night folder, run `doctor`, or resume/re-run an existing pipeline from recent-run history (`~/.config/photpipe/history.yaml`):
+### Step 1: Clone the repository
 
 ```bash
-# Open top-level interactive menu
-photpipe
-
-# Interactive run/resume picker (shows DONE/PENDING status per filter & stage)
-photpipe run -i
-
-# Pass a run directory directly (auto-resolves to <dir>/run_config.yaml)
-photpipe run --config /path/to/GRB261010A_run -i
+git clone <repo-url> Photometry_pipeline
+cd Photometry_pipeline
 ```
 
-Before executing, interactive mode prints the exact reproducible `photpipe run ...` CLI command and lets you run, dry-run, or adjust options.
+### Step 2: Install Core + Pre-photometry (+ optional AutoPhOT)
 
-## CLI Quickstart
+`scripts/install.sh` uses `micromamba`, `mamba`, or `conda` exclusively, requires no `sudo`, and avoids Ubuntu 24.04 PEP 668 system-Python errors.
 
 ```bash
-# Interactive hub (5 items: init, run/resume, classify, doctor, exit)
+# Preview planned commands without changing anything
+bash scripts/install.sh --with-autophot --dry-run
+
+# Recommended: Core + Stages 1 to 4 + isolated AutoPhOT (5b) env + astap_cli
+bash scripts/install.sh --with-autophot
+
+# Core + Stages 1 to 4 only (skip AutoPhOT)
+bash scripts/install.sh
+```
+
+Pass `--skip-astap` if you already have `astap` or `astap_cli` installed. The installer merges detected paths into `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` without overwriting existing custom keys.
+
+### Step 3: Download astrometry catalogs
+
+Download an ASTAP star database and/or FOV-scoped Astrometry.net index files into `~/.local/share/photpipe/`:
+
+```bash
+# Preview planned downloads for a 10-arcmin FOV
+python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --dry-run
+
+# Download ASTAP D80 + Astrometry.net indices scoped to your telescope FOV
+python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10
+```
+
+Picking an ASTAP database:
+- `d80` (~1.0 GB): deep small-FOV imagers (for example 3.6m DOT 4K or ADFOSC, 6' to 15' FOV).
+- `d50` (~500 MB): medium-FOV telescopes (15' to 45' FOV).
+- `d20` (~250 MB): fast wide-FOV cameras (>45' FOV).
+
+### Step 4: Activate the environment and run `photpipe doctor`
+
+```bash
+conda activate astro_photometry   # or: micromamba activate astro_photometry
+photpipe doctor
+```
+
+A healthy standard installation shows `PASS` for `Config` and all `Required` rows (`Core Python Env`, `tkinter (GUI)`, `ASTAP + Star DB`, `solve-field + indices`). Any optional engine you did not install (`AutoPhOT`, `Env: pyraf`, `DAOPHOT / ALLSTAR`) appears as `OPTIONAL` or `INFO`, which is normal and does not block running the installed stages.
+
+### Step 5 (Optional): Set up standalone DAOPHOT II (`5a`)
+
+Because DAOPHOT II is distributed under Peter Stetson's license, this repository never includes `dao2.zip` binaries or bakes them into container images. Supply your own `dao2.zip` bundle and run `scripts/setup_daophot.sh`:
+
+```bash
+# Arch / CachyOS / Fedora / Ubuntu 24.04+ (ubuntu:22.04 Distrobox)
+bash scripts/setup_daophot.sh --backend distrobox --dao2-zip /path/to/dao2.zip
+
+# Ubuntu 22.04 LTS native i386 (no container needed)
+bash scripts/setup_daophot.sh --backend native --dao2-zip /path/to/dao2.zip
+
+# HPC cluster (Apptainer .sif built from containers/Containerfile)
+bash scripts/setup_daophot.sh --backend apptainer --dao2-zip /path/to/dao2.zip
+
+# Adopt an existing working Distrobox container without rebuilding
+bash scripts/setup_daophot.sh --backend adopt --container <existing-box-name>
+```
+
+Additional options:
+- `--debs-dir <dir>`: install `gcc-3.4-base_3.4.6-6ubuntu5_i386.deb` and `libg2c0_3.4.6-6ubuntu5_i386.deb` offline instead of downloading from `old-releases.ubuntu.com`.
+- `--skip-sha256`: bypass SHA-256 verification on the legacy `.deb` files (prints a warning; only use if a mirror changes).
+- `--dry-run`: print planned steps without modifying containers or `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml`.
+
+After setup completes, run `photpipe doctor` to confirm the live non-interactive STDIN smoke test passes for both `daophot` and `allstar`.
+
+---
+
+## Quick Start: First Reduction
+
+### Interactive menus
+
+```bash
+# Launch the top-level menu (init, run/resume, classify, doctor, exit)
 photpipe
 
-# Interactive setup wizard (frame discovery + unified Stage 5a DAOPHOT / 5b AutoPhOT workflows)
+# Create a new run_config.yaml interactively
 photpipe init
 
-# Interactive resume/re-run launcher with 6-column status table (1:Preproc .. 4:WCS, 5a:DAOPHOT, 5b:AutoPhOT)
+# Resume or re-run an existing pipeline with per-filter DONE/PENDING status
 photpipe run -i
-
-# Classify a mixed raw-night directory without modifying raw files
-photpipe classify /path/to/raw_night --preset dot_imager_4k
-
-# Preview execution plan without running anything
-photpipe run --config run_config.yaml --dry-run
-
-# Unified Stage 5 engine choices via --steps (1..4, 5a/daophot, 5b/autophot, both)
-photpipe run --config run_config.yaml --steps 1,2,3,4              # Pre-photometry only (up to WCS)
-photpipe run --config run_config.yaml --steps 1,2,3,4,5a           # Full pipeline — DAOPHOT
-photpipe run --config run_config.yaml --steps 1,2,3,4,5b           # Full pipeline — AutoPhOT
-photpipe run --config run_config.yaml --steps 1,2,3,4,both         # Full pipeline — Both engines
-photpipe run --config run_config.yaml --steps 5a,5b --force        # Photometry-only comparison (DAOPHOT + AutoPhOT)
-
-# Direct AutoPhOT CLI shortcut (on existing Stage 4 *_wcs.fits)
-photpipe autophot --config run_config.yaml --subtract
-
-# GRB point-source run (semi-auto interactive Matplotlib GUI; classifier.auto_confirm=true stays non-blocking)
-photpipe run --config run_config.yaml --science-mode grb --mode semi-auto
-
-# Resolved bright galaxy field (interactive segmentation sliders + Gaia ZP)
-photpipe run --config run_config.yaml --science-mode resolved_galaxy --mode semi-auto
-
-# Compact/unresolved host galaxy (SUBSTAR neighbor subtraction + Kron/CoG + ZP_ap)
-photpipe run --config run_config.yaml --science-mode unresolved_galaxy --mode semi-auto
-
-# Multi-filter mixed-night batch run (reuses shape-matched MasterBias across bands)
-photpipe run --config run_config.yaml --filters all --mode auto
-
-# Partial run starting directly at Stage 4/5 on an existing stacked FITS
-photpipe run --config run_config.yaml --from-step 4 --stacked-image /path/to/stack.fits --solver astap
-
-# Strict plate solver (no fallback) or explicit fallback chain
-photpipe run --config run_config.yaml --steps 4 --solver astrometry_local --strict-solver
-photpipe run --config run_config.yaml --steps 4 --fallback-order astap,astrometry_local,ref_image
 ```
 
-## Output Directory Layout
-
-Every run writes cleanly to `<work_dir>/<filter>/` (no CWD pollution):
-```text
-<work_dir>/
-├── frames_manifest.yaml        # Classifier audit trail (mixed_night layout)
-├── shared_bias/                # Shape-matched MasterBias reused across filters
-└── <filter>/
-    ├── run_config.yaml         # Effective config (updated when semi-auto widgets tune params)
-    ├── 01_preproc/
-    ├── 02_cosmic_ray/
-    ├── 03_stack/
-    ├── 04_astrometry/
-    ├── 05_photometry/{work,output}/
-    └── logs/
-```
-
-## Jupytext Notebook Workflow
-
-All five scripts in `stages/` are paired with `.ipynb` notebooks in `py:percent` format with embedded outputs stripped for clean Git diffs. You can open any `stages/stage*.ipynb` directly in JupyterLab or VS Code — it auto-loads `./run_config.yaml` if present or falls back to inline notebook defaults. To sync after editing:
+### Practical CLI examples
 
 ```bash
-jupytext --sync stages/*.py
+# Preview the execution plan without running any stage
+photpipe run --config run_config.yaml --dry-run
+
+# Full pipeline across all detected filters using the pure-Python Stage 1 & 3 backend + AutoPhOT (5b)
+photpipe run --config run_config.yaml --filters all --steps 1,2,3,4,5b --preproc-backend python --mode auto
+
+# Run Stages 1 to 4 + both DAOPHOT (5a) and AutoPhOT (5b) in semi-auto mode
+photpipe run --config run_config.yaml --steps 1,2,3,4,both --mode semi-auto
+
+# Run photometry directly on an existing WCS-calibrated FITS image (skipping Stages 1 to 4)
+photpipe run --config run_config.yaml --steps 5a,5b --input-image /path/to/target_{filter}_wcs.fits --mode auto
+
+# Force re-running Stage 5a in unresolved_galaxy mode
+photpipe run --config run_config.yaml --steps 5a --science-mode unresolved_galaxy --force
+
+# Direct AutoPhOT CLI shortcut with template subtraction
+photpipe autophot --config run_config.yaml --subtract
 ```
+
+In `semi-auto` mode, `photpipe` opens the pre-flight `tkinter` config inspector and interactive Matplotlib review windows when a display is available, and falls back to a terminal prompt automatically over headless SSH. In `auto` mode, every stage runs unattended with tee'd log files.
+
+---
+
+## Output Layout and Reports
+
+Each run writes under `<work_dir>` without cluttering the current working directory:
+
+```text
+<work_dir>/
+├── frames_manifest.yaml                  # Auto-classified frame list (mixed_night layout)
+├── shared_bias/                          # Shape-matched MasterBias reused across filters
+├── autophot_direct/                      # Staged AutoPhOT (5b) inputs (or autophot_subtract/)
+├── autophot_direct_REDUCED/              # AutoPhOT LightCurve_Output.csv, plots, and *_autophot_report.md
+└── <filter>/
+    ├── run_config.yaml                   # Effective per-filter config
+    ├── 01_preproc/                       # MasterBias, MasterFlat, NormMasterFlat, BPM, fb_*.fits
+    ├── 02_cosmic_ray/                    # cfb_*.fits
+    ├── 03_stack/                         # <target>_<filter>_stack.fits
+    ├── 04_astrometry/                    # <target>_<filter>_wcs.fits + finding chart PNG/PDF
+    ├── 05_photometry/
+    │   └── <science_mode>/               # grb | unresolved_galaxy | resolved_galaxy
+    │       ├── run_config.yaml           # Mode-specific config snapshot
+    │       ├── work/                     # DAOPHOT intermediates (img.fits, .coo, .als, .psf)
+    │       └── output/
+    │           ├── <target>_pipeline.log
+    │           ├── <target>_<filter>_summary.json
+    │           ├── <target>_<filter>_<mode>_report.md
+    │           ├── fwhm/
+    │           ├── zero_point/           # ZP & color-term diagnostic PNGs
+    │           └── photometry/           # Target PSF residual, radial profile, PSF map, finding chart PNGs
+    └── logs/                             # Timestamped pipeline and per-stage logs
+```
+
+---
+
+## Config Precedence and Environment Overrides
+
+Machine-local paths are resolved in this order:
+
+1. `--site <path>` CLI flag
+2. `$PHOTPIPE_SITE_CONFIG`
+3. `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` (recommended; written by `scripts/install.sh` and `scripts/setup_daophot.sh`)
+4. `<repo>/config/site.yaml` (legacy repo-local override, gitignored)
+5. Built-in defaults plus `PATH` and `~/.local/share/photpipe/` auto-discovery
+
+Supported environment-variable overrides:
+- Python environments: `PHOTPIPE_CONDA_EXE`, `PHOTPIPE_ASTRO_PYTHON`, `PHOTPIPE_AUTOPHOT_PYTHON`, `PHOTPIPE_PYRAF_PYTHON`, `PHOTPIPE_PREPROC_BACKEND`
+- Plate solving: `PHOTPIPE_ASTAP_BIN`, `PHOTPIPE_ASTAP_DB_DIR`, `PHOTPIPE_SOLVE_FIELD_BIN`, `PHOTPIPE_ASTROMETRY_INDEX_DIR`, `ASTROMETRY_API_KEY`
+- Stage 5a DAOPHOT II: `PHOTPIPE_DAOPHOT_BACKEND`, `PHOTPIPE_DAOPHOT_CONTAINER`, `PHOTPIPE_DAOPHOT_SIF`, `PHOTPIPE_DAOPHOT_BIN_DIR`, `PHOTPIPE_DAOPHOT_BIN`, `PHOTPIPE_ALLSTAR_BIN`, `PHOTPIPE_OPT_TEMPLATE_DIR`
+
+Instrument presets live in `config/instruments/` (`dot_imager_4k.yaml`, `dot_adfosc.yaml`, `dfot_2k.yaml`, `dfot_512.yaml`, and `custom_template.yaml`).
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `photpipe: command not found` | `astro_photometry` Conda env is not active | Run `conda activate astro_photometry` (or `micromamba activate astro_photometry`) |
+| Distrobox / Podman fails on Ubuntu 24.04+ | AppArmor sets `apparmor_restrict_unprivileged_userns=1` | Enable a rootless Podman AppArmor profile, or use `--backend apptainer` for Stage 5a |
+| `subuid=MISSING` in `photpipe doctor` | User lacks rootless UID/GID ranges in `/etc/subuid` | Run `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER` and log out/in |
+| Headless SSH session (`DISPLAY=unset`) | No X11/Wayland server | Run with `--mode auto`; `semi-auto` also falls back to a terminal prompt automatically |
+| `libg2c.so.0`, `libncurses.so.5`, or `exec format error` in Stage 5a | Missing 32-bit `i386` runtime libs, or non-`x86_64` host | On `x86_64`, re-run `bash scripts/setup_daophot.sh --dao2-zip <path>`; on ARM/`aarch64`, use Stage 5b (AutoPhOT) |
+| `ASTAP + Star DB` or `solve-field + indices` warning in `doctor` | Star catalogs not downloaded yet | Run `python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10` |
+| `preproc.backend='pyraf'` fails with PyRAF missing | Explicit `pyraf` requested on a PyRAF-free machine | Pass `--preproc-backend python` or set `preproc.backend: auto` in `run_config.yaml` |
+
+---
+
+## Contributing, Tests, and Notebooks
+
+- **Run the unit test suite:**
+  ```bash
+  python -m unittest discover -s tests -v
+  ```
+- **Sync Jupytext notebooks:** All stage scripts in `stages/stage*.py` are paired with `stages/stage*.ipynb` (`py:percent` format, outputs stripped). After editing any stage script, run:
+  ```bash
+  jupytext --sync stages/stage*.py
+  ```

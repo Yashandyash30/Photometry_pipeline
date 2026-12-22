@@ -51,7 +51,10 @@ for cand in micromamba mamba conda; do
 done
 if [[ -z "$CONDA_BIN" ]]; then
   echo "ERROR: micromamba, mamba, or conda not found on PATH." >&2
-  echo "Install Miniforge or Micromamba first: https://github.com/conda-forge/miniforge" >&2
+  echo "Install Miniforge (recommended, no sudo required):" >&2
+  echo "  curl -L -O https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-\$(uname -m).sh" >&2
+  echo "  bash Miniforge3-Linux-\$(uname -m).sh" >&2
+  echo "Or install Micromamba: https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html" >&2
   exit 1
 fi
 echo "[1/4] Using environment manager: $CONDA_BIN"
@@ -162,5 +165,7 @@ PYEOF
 fi
 
 echo "Done! Next steps:"
-echo "  1. Download star catalogs: python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10"
-echo "  2. Verify setup:           photpipe doctor"
+echo "  1. Activate the environment:  conda activate astro_photometry   # (or: micromamba activate astro_photometry)"
+echo "  2. Download star catalogs:    python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10"
+echo "  3. Verify setup:              photpipe doctor"
+echo "  4. Launch interactive menu:   photpipe"
