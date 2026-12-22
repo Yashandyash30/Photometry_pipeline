@@ -77,6 +77,8 @@ To check out a tagged release instead of `master`:
 git checkout v1.1-portable
 ```
 
+> **Note (`master` recommended):** `master` includes newer cross-Linux PEP 668 `pip` isolation, catalog download profiles/HTTP Range resume, AutoPhOT GitHub tarball installation, and `photpipe configure-astrometry-key` updates that are not in the older `v1.1-portable` tag. Stay on `master` unless you specifically need that historical baseline.
+
 **Verify:**
 
 ```bash
@@ -92,6 +94,10 @@ Running `scripts/install.sh` satisfies four `photpipe doctor` checks automatical
 2. Installs headless `astap_cli` into `~/.local/bin/astap_cli` on `x86_64` Linux (unless `--skip-astap` is passed or `astap` is already present).
 3. Writes or merges `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` (eliminating the `machine/site.yaml` fallback `WARN` while preserving any existing custom keys).
 4. With `--with-autophot`, also creates or updates the isolated `autophot` (Stage `5b`) environment and installs `Astro-Sean/autophot`, `sfft==1.7.3`, and `sip_tpv==1.1` via that environment's isolated `python -m pip`.
+
+At the end of an interactive terminal run (after the core install finishes), `scripts/install.sh` asks one optional `[y/N]` question (default **No**) offering to run `photpipe configure-astrometry-key`. It automatically skips prompting on non-TTY/headless/CI runs, `--dry-run`, `--non-interactive`, or if an API key is already configured.
+
+Supported flags: `--with-autophot`, `--skip-astap`, `--no-global-shim`, `--non-interactive`, `--dry-run`.
 
 Preview first with `--dry-run`, then run the installer (safe to re-run; existing environments are updated in place):
 
@@ -194,6 +200,8 @@ Catalogs install into `~/.local/share/photpipe/` (outside the git repository). B
 | **Option A: Minimal (Recommended to start)** | `python scripts/download_catalogs.py --profile minimal --astap-db d80` | ~1.13 GiB (`d80`), ~859 MiB (`d50`), ~381 MiB (`d20`) | Fast setup; local ASTAP solves most fields in <1 s (`d80` for <15' FOV, `d50` for 15' to 45', `d20` for >45') |
 | **Option B: Full Offline** | `python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10` | ~10 to 13 GiB at 10' FOV (~15 GB free recommended) | Offline backup with both ASTAP and local `solve-field` (`4202` ~4.8 GiB, `4203` ~2.5 GiB, `4204` ~1.3 GiB, `4205` ~0.65 GiB, plus D80 ~1.13 GiB) |
 | **Option C: Astrometry.net Only** | `python scripts/download_catalogs.py --profile astrometry-only --fov-arcmin 10` | ~9.3 GiB at 10' FOV | ASTAP is already installed and you only want `solve-field` index tiles |
+
+Want to skip local catalog downloads altogether and rely on online solving? Jump to **[Optional D: Online `nova.astrometry.net` API Key](#optional-d-online-novaastrometrynet-api-key)** to configure `photpipe configure-astrometry-key`.
 
 ### Preview and check progress anytime
 
@@ -332,7 +340,7 @@ Stages 1 and 3 run PyRAF-free via `preproc.backend: auto` / `python`. Only set `
 
 ### Optional D: Online `nova.astrometry.net` API Key
 
-Local `ASTAP` and `solve-field` run first and work offline. To enable optional online fallback via `nova.astrometry.net` (never stored in `machine.yaml` or `site.yaml`):
+Local `ASTAP` and `solve-field` run first and work offline. You can get a free API key from `https://nova.astrometry.net/api_help` to enable optional online fallback via `nova.astrometry.net` (never stored in `machine.yaml` or `site.yaml`):
 
 ```bash
 # Interactive hidden prompt (saves to OS keyring, or falls back to chmod 600 ~/.astropy/config/astroquery.cfg)
@@ -346,6 +354,9 @@ photpipe configure-astrometry-key --clear
 # Headless / HPC / CI alternative
 export PHOTPIPE_ASTROMETRY_API_KEY="<your-key>"
 ```
+
+- **When you are asked:** Stages 1–5 never pause to prompt for an API key mid-run. Key setup is only offered optionally at the end of an interactive `scripts/install.sh` run, or invoked manually with `photpipe configure-astrometry-key`.
+- **How Stage 4 uses it:** `astrometry_online` is already the final entry in the default `plate_solve.fallback_order` (`["astap", "astrometry_local", "ref_image", "astrometry_online"]`). Under default `plate_solve.solver: auto`, Stage 4 automatically falls back to `nova.astrometry.net` only if the earlier local solvers fail and a key is configured (otherwise it logs an `INFO` message and skips online solving cleanly). You can also select it directly with `--solver astrometry_online` (or `plate_solve.solver: astrometry_online`).
 
 Privacy note: even with `publicly_visible='n'` and source-list upload (`force_image_upload=False`), `nova.astrometry.net` job logs (including solved RA/Dec) are accessible to anyone who knows the job ID. Keep unpublished transient or Target-of-Opportunity (ToO) frames on local `ASTAP` / `solve-field`.
 

@@ -265,6 +265,30 @@ class TestRuntimeResolver(unittest.TestCase):
         self.assertEqual(proc_no_shim.returncode, 0, proc_no_shim.stderr)
         self.assertIn("Skipping global launcher (--no-global-shim)", proc_no_shim.stdout)
 
+        # --non-interactive --dry-run and CI=true both succeed non-blocking and keep Step 5 intact
+        proc_ni = subprocess.run(
+            ["bash", str(rt.REPO_ROOT / "scripts" / "install.sh"), "--non-interactive", "--dry-run"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc_ni.returncode, 0, proc_ni.stderr)
+        self.assertIn("5. (Optional) Online WCS key: photpipe configure-astrometry-key", proc_ni.stdout)
+        self.assertNotIn("configure a nova.astrometry.net API key for online WCS fallback now?", proc_ni.stdout)
+
+        proc_ci = subprocess.run(
+            ["env", "-i", f"PATH={os.environ.get('PATH', '')}", f"HOME={os.environ.get('HOME', '')}", "CI=true",
+             "bash", str(rt.REPO_ROOT / "scripts" / "install.sh"), "--dry-run"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc_ci.returncode, 0, proc_ci.stderr)
+        self.assertIn("5. (Optional) Online WCS key: photpipe configure-astrometry-key", proc_ci.stdout)
+        self.assertNotIn("configure a nova.astrometry.net API key for online WCS fallback now?", proc_ci.stdout)
+
     def test_install_sh_does_not_overwrite_unrelated_local_bin_photpipe(self):
         fake_home = self.root / "fake_home"
         custom_shim = fake_home / ".local" / "bin" / "photpipe"

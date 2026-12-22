@@ -10,6 +10,7 @@ WITH_AUTOPHOT=0
 DRY_RUN=0
 SKIP_ASTAP=0
 NO_GLOBAL_SHIM=0
+NON_INTERACTIVE=0
 
 resolve_env_python() {
   local env_name="$1"
@@ -73,15 +74,17 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-astap) SKIP_ASTAP=1; shift ;;
     --no-global-shim) NO_GLOBAL_SHIM=1; shift ;;
+    --non-interactive) NON_INTERACTIVE=1; shift ;;
     -h|--help)
       cat <<'EOF'
-Usage: bash scripts/install.sh [--with-autophot] [--skip-astap] [--no-global-shim] [--dry-run]
+Usage: bash scripts/install.sh [--with-autophot] [--skip-astap] [--no-global-shim] [--non-interactive] [--dry-run]
 
 Options:
-  --with-autophot   Also create/update the isolated `autophot` (Stage 5b) environment.
-  --skip-astap      Skip downloading astap_cli into ~/.local/bin/astap_cli.
-  --no-global-shim  Skip creating the global ~/.local/bin/photpipe launcher.
-  --dry-run         Print planned commands without modifying environments or files.
+  --with-autophot    Also create/update the isolated `autophot` (Stage 5b) environment.
+  --skip-astap       Skip downloading astap_cli into ~/.local/bin/astap_cli.
+  --no-global-shim   Skip creating the global ~/.local/bin/photpipe launcher.
+  --non-interactive  Skip the optional end-of-install nova.astrometry.net API key prompt.
+  --dry-run          Print planned commands without modifying environments or files.
 EOF
       exit 0
       ;;
@@ -361,3 +364,49 @@ echo "       $CONDA_NAME run -n astro_photometry python \"$REPO_ROOT/scripts/dow
 echo "  3. Verify setup:              photpipe doctor"
 echo "  4. Launch interactive menu:   photpipe"
 echo "  5. (Optional) Online WCS key: photpipe configure-astrometry-key   # only needed if skipping local catalogs or enabling online fallback"
+
+prompt_optional_astrometry_key() {
+  if [[ "$DRY_RUN" -eq 1 || "$NON_INTERACTIVE" -eq 1 ]]; then
+    return 0
+  fi
+  local ci_lc="${CI:-}"
+  ci_lc="${ci_lc,,}"
+  if [[ -n "$ci_lc" && "$ci_lc" != "0" && "$ci_lc" != "false" ]]; then
+    return 0
+  fi
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    return 0
+  fi
+  if [[ -z "${ENV_BIN:-}" || ! -x "$ENV_BIN/photpipe" ]]; then
+    return 0
+  fi
+
+  local key_status
+  key_status="$("$ENV_BIN/photpipe" configure-astrometry-key --status 2>/dev/null || true)"
+  if [[ "$key_status" != *"not configured"* && "$key_status" == *"configured"* ]]; then
+    return 0
+  fi
+
+  echo ""
+  local reply=""
+  local read_rc=0
+  trap 'echo ""; echo "Skipped. Core installation is complete; run '\''photpipe configure-astrometry-key'\'' anytime later."; trap - INT; return 0' INT
+  read -r -p "Optional: configure a nova.astrometry.net API key for online WCS fallback now? [y/N] " reply || read_rc=$?
+  trap - INT
+  if [[ "$read_rc" -eq 0 ]]; then
+    case "$reply" in
+      [Yy]|[Yy][Ee][Ss])
+        "$ENV_BIN/photpipe" configure-astrometry-key || \
+          echo "Warning: skipped API key configuration; run 'photpipe configure-astrometry-key' later."
+        ;;
+      *)
+        echo "Skipped. You can run 'photpipe configure-astrometry-key' anytime later."
+        ;;
+    esac
+  else
+    echo ""
+    echo "Skipped. You can run 'photpipe configure-astrometry-key' anytime later."
+  fi
+}
+
+prompt_optional_astrometry_key
