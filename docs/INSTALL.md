@@ -398,15 +398,93 @@ Key environment-variable overrides: `PHOTPIPE_CONDA_EXE`, `PHOTPIPE_ASTRO_PYTHON
 
 ---
 
-## Updating, Tests, and Uninstalling
+## Updating an Existing Installation
+
+Follow these steps whenever new commits are pushed to `origin/master`.
+
+### 1. Pull the latest commits cleanly
 
 ```bash
-# Update code & editable package
-cd Photometry_pipeline && git pull
-conda run -n astro_photometry python -m pip install --no-deps -e .
+cd ~/Photometry_pipeline   # or wherever you cloned the repository
+git status --short
+git pull --ff-only origin master
+git log -3 --oneline
+```
 
+- `--ff-only` stops if your local branch has diverged from `origin/master`, preventing accidental merge commits.
+- If `git status --short` shows local edits to tracked files, stash them before pulling and re-apply afterward if still needed:
+  ```bash
+  git stash push -u -m "local-changes"
+  git pull --ff-only origin master
+  git stash pop
+  ```
+
+### 2. Refresh the editable install, scripts, and environment
+
+- **Fast code or metadata refresh** (when dependencies and system helpers did not change):
+  ```bash
+  conda run -n astro_photometry python -m pip install --no-deps -e .
+  ```
+  Keep `--no-deps` before `-e`. If `astro_photometry` is already active in your shell, `python -m pip install --no-deps -e .` works directly. If a global `pip.conf` or `PIP_REQUIRE_VIRTUALENV=1` interferes, run `bash scripts/install.sh` instead so `pip` runs in an isolated environment.
+
+- **Full script, shim, and dependency refresh** (recommended whenever `scripts/install.sh`, `envs/environment.yml`, launcher shims, or `astap_cli` probes change):
+  ```bash
+  bash scripts/install.sh                  # Core + Stages 1 to 4
+  bash scripts/install.sh --with-autophot  # Include Stage 5b AutoPhOT if used on this host
+  ```
+  Add `--non-interactive` for headless or scripted updates, or `--skip-astap` / `--no-global-shim` if you manage those separately. Re-running `scripts/install.sh` updates Conda packages in place, refreshes the editable install and `~/.local/bin/photpipe` shim, and re-runs the `astap_cli` glibc probe while preserving custom keys in `~/.config/photpipe/machine.yaml`, your science data directories, and any saved `nova.astrometry.net` API key.
+
+- **Other scripts under `scripts/`:**
+  - `scripts/download_catalogs.py`: run only if you want to inspect or add plate-solving catalogs (see Step 3 below).
+  - `scripts/setup_daophot.sh`: re-run only if you use optional Stage `5a` DAOPHOT II and container or runtime definitions changed.
+  - `scripts/audit_run.py`: standalone post-run photometry audit helper; no refresh step is needed on update.
+
+### 3. Sync plate-solving catalogs if FOV coverage changed (optional)
+
+Check what is already installed before downloading anything:
+
+```bash
+conda run -n astro_photometry python scripts/download_catalogs.py --status --fov-arcmin 10
+# Or for narrow ~6.8' fields (3.6m DOT 4K / older-glibc hosts):
+conda run -n astro_photometry python scripts/download_catalogs.py --status --fov-arcmin 6.8
+```
+
+Run the downloader only when new index series are missing:
+
+```bash
+# General 10' through wide-field (4202-4210) + ASTAP D80
+conda run -n astro_photometry python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10
+
+# Narrow ~6.8' DOT 4K / older-glibc hosts (adds 4201)
+conda run -n astro_photometry python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 6.8
+```
+
+Completed files are skipped automatically and interrupted `.part` files resume via HTTP Range unless you pass `--force`.
+
+### 4. Verify after updating
+
+```bash
+# Check environments, binaries, catalogs, and config
+photpipe doctor
+
+# Optional: dry-run against an existing run_config.yaml
+photpipe run --config /path/to/run_config.yaml --dry-run
+
+# Optional: run the full unit test suite
+conda run -n astro_photometry python -m unittest discover -s tests -v
+```
+
+On older-`glibc` hosts (for example Ubuntu 21.04 with glibc 2.33), `photpipe doctor` reports the `astap_cli` glibc mismatch clearly and Stage 4 falls back to `astrometry_local` (`solve-field`).
+
+> **Multiple machines:** Repeat the pull and refresh steps on each laptop, workstation, or server running `photpipe`. Commits pushed from a development machine are pulled onto client hosts rather than pushed directly.
+
+---
+
+## Tests and Uninstalling
+
+```bash
 # Run full unit test suite (and sync notebooks after editing stages/stage*.py)
-python -m unittest discover -s tests -v
+conda run -n astro_photometry python -m unittest discover -s tests -v
 jupytext --sync stages/stage*.py
 
 # Uninstall
