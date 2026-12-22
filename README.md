@@ -69,18 +69,21 @@ Pass `--skip-astap` if you already have `astap` or `astap_cli` installed. The in
 Download an ASTAP star database and/or FOV-scoped Astrometry.net index files into `~/.local/share/photpipe/`:
 
 ```bash
-# Preview planned downloads for a 10-arcmin FOV
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --dry-run
+# Preview planned downloads
+python scripts/download_catalogs.py --profile minimal --astap-db d80 --dry-run
 
-# Download ASTAP D80 + Astrometry.net indices scoped to your telescope FOV
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10
+# Minimal (recommended to start: ASTAP D80 only, ~1.13 GiB)
+python scripts/download_catalogs.py --profile minimal --astap-db d80
 
-# Skip ASTAP (Astrometry.net only), or force re-download
-python scripts/download_catalogs.py --astap-db none --fov-arcmin 10
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --force
+# Full offline (ASTAP D80 + FOV-scoped Astrometry.net indices, ~10-13 GiB at 10' FOV)
+python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10
+
+# Check progress or resume after Ctrl+C / network drop (HTTP Range resumes .part files)
+python scripts/download_catalogs.py --status --fov-arcmin 10
+python scripts/download_catalogs.py --profile astrometry-only --fov-arcmin 10
 ```
 
-All scripts resolve the repository root automatically, so you can also run them from any working directory using their full path (for example `python /path/to/Photometry_pipeline/scripts/download_catalogs.py ...`).
+Press `Ctrl+C` anytime to pause cleanly and re-run the same command to resume; see [docs/INSTALL.md](docs/INSTALL.md) for upgrading `minimal` to `full` and `--force` options. All scripts resolve the repository root automatically, so you can run them from any working directory by path.
 
 Picking an ASTAP database:
 - `d80` (~1.13 GiB): deep small-FOV imagers (for example 3.6m DOT 4K or ADFOSC, 6' to 15' FOV).

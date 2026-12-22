@@ -1,43 +1,40 @@
 # `photpipe` Installation Guide (From Scratch)
 
-This guide takes you from a clean Linux installation to a working optical CCD reduction with `photpipe`. All core and AutoPhOT packages install rootlessly through `conda-forge` (`micromamba`, `mamba`, or `conda`), so you do not need `sudo` or system Python changes for standard operation.
+Follow **Steps 0 through 5** in order to reach a clean, zero-`WARN` `photpipe doctor` check on any Linux machine. All required packages and AutoPhOT install rootlessly via `conda-forge` (`micromamba`, `mamba`, or `conda`), with no `sudo` or system Python changes.
 
 ---
 
-## 1. Choose Your Setup
+## Quick Overview & Setup Map
 
-| Setup | Included Stages & Tools | Requirements | Best For |
+| Track | Steps | Disk Space | What You Get |
 | :--- | :--- | :--- | :--- |
-| **Standard (Recommended)** | Core CLI + Pre-photometry (Stages 1 to 4, pure-Python backend) + AutoPhOT (Stage `5b` with SExtractor, SCAMP, SWarp, SFFT) | Miniforge / Micromamba / Conda only. No containers, no `sudo`. | Most users on any Linux distribution or HPC server |
-| **Core + Pre-photometry Only** | Core CLI + Stages 1 to 4 (omit `--with-autophot`) | Single `astro_photometry` Conda environment | Users who only need calibrated stacks, WCS plate solving, or external photometry |
-| **+ Standalone DAOPHOT II (`5a`, optional)** | 32-bit `i386` `daophot` and `allstar` via `scripts/setup_daophot.sh` | User-supplied `dao2.zip` on `x86_64` Linux (`ubuntu:22.04` Distrobox, native Ubuntu 22.04, Apptainer `.sif`, or `--backend adopt`) | Users who want DAOPHOT II PSF / Kron photometry alongside or instead of AutoPhOT |
-| **+ Legacy PyRAF (optional)** | IRAF `zerocombine`, `flatcombine`, `ccdproc`, `imcombine` for Stages 1 and 3 | Separate `pyraf` Conda environment + `preproc.backend: pyraf` | Reproducing older IRAF workflows (not needed for normal runs) |
+| **Core Pipeline (Required, zero `WARN`s)** | Steps 0 to 5 | ~3.2 GB (`minimal` ASTAP D80) or ~12 to 16 GB (`full` at 10' FOV) | Core CLI, pure-Python Stages 1 to 4 (calibration, CR removal, alignment, stacking, WCS plate solving), `tkinter` pre-flight GUI, `~/.config/photpipe/machine.yaml` |
+| **Optional A: AutoPhOT (`5b`)** | Pass `--with-autophot` in Step 2 (or add later) | +2.5 GB | Isolated `autophot` env with SExtractor, SCAMP, SWarp, SFFT template subtraction |
+| **Optional B: DAOPHOT II (`5a`)** | Optional Add-on B (`x86_64` only) | +350 MB | Standalone 32-bit `i386` `daophot` + `allstar` using your own `dao2.zip` |
+| **Optional C: Legacy PyRAF** | Optional Add-on C | +1.5 GB | Optional IRAF backend (`preproc.backend: pyraf`); not needed for normal runs |
+| **Optional D: Online `nova.astrometry.net` Key** | Optional Add-on D | 0 MB | Optional online WCS fallback via `photpipe configure-astrometry-key` |
+
+Uninstalled optional add-ons appear as `OPTIONAL` or `INFO` in `photpipe doctor`, never as `WARN` or `FAIL`.
 
 ---
 
-## 2. Supported Operating Systems, Architecture, and Disk Space
+## Supported Operating Systems, Architecture, and Disk Space
 
 | Platform | Core + Stages 1 to 4 + AutoPhOT (`5b`) | Optional DAOPHOT II (`5a`, `x86_64` only) |
 | :--- | :--- | :--- |
 | **Ubuntu 22.04 LTS** | `scripts/install.sh` (rootless Conda) | `--backend native` or `--backend distrobox` |
-| **Ubuntu 24.04+** | `scripts/install.sh` (avoids system Python PEP 668) | `--backend distrobox` or `--backend apptainer` (`libncurses5:i386` was removed from 24.04 repos; check AppArmor userns below) |
+| **Ubuntu 24.04+** | `scripts/install.sh` (avoids system Python PEP 668) | `--backend distrobox` or `--backend apptainer` (check AppArmor userns below) |
 | **Arch / CachyOS / Manjaro** | `scripts/install.sh` (rootless Conda) | `--backend distrobox` (recommended) |
 | **Fedora & Immutable (Silverblue, Bazzite, SteamOS)** | `scripts/install.sh` (rootless Conda) | `--backend distrobox` (recommended) |
-| **Shared Servers / HPC** | `scripts/install.sh` (rootless Conda, run with `--mode auto`) | `--backend apptainer` (`.sif` image, no root or Podman daemon needed) |
+| **Shared Servers / HPC** | `scripts/install.sh` (rootless Conda, run with `--mode auto`) | `--backend apptainer` (`.sif`, no root or Podman daemon) |
 
-- **Architecture:** Core `photpipe`, Stages 1 to 4 (pure Python), `solve-field`, and AutoPhOT (`5b`) work on both `x86_64` and `aarch64`. The pre-compiled `dao2.zip` binaries (Stage 5a) and the pre-built `astap_cli` tarball require `x86_64` Linux. On `aarch64`, use `solve-field` for Stage 4 and AutoPhOT (`5b`) for Stage 5.
-- **Approximate disk space:**
-  - Miniforge + `astro_photometry` core environment: ~2.0 GB
-  - Optional `autophot` environment (`--with-autophot`): ~2.5 GB
-  - ASTAP star database: ~250 MB (`d20`), ~500 MB (`d50`), or ~1.0 GB (`d80`)
-  - Astrometry.net FOV-scoped index files: ~200 MB to ~5 GB (depends on `--fov-arcmin`)
-  - Optional `ubuntu:22.04` Distrobox or Apptainer image for Stage 5a: ~350 MB
+- **Architecture:** Core `photpipe`, Stages 1 to 4, `solve-field`, and AutoPhOT (`5b`) work on both `x86_64` and `aarch64`. Pre-built `astap_cli` and 32-bit `dao2.zip` binaries require `x86_64` Linux. On `aarch64`, use `solve-field` for Stage 4 and AutoPhOT (`5b`) for Stage 5.
 
 ---
 
-## 3. Step 0: Install Prerequisites (Git and Miniforge / Micromamba)
+## Step 0: Install Prerequisites (Git and Miniforge / Micromamba)
 
-Install `git`, `curl`, and `ca-certificates` if they are not already present:
+Install `git`, `curl`, `ca-certificates`, and `unzip` if missing:
 
 ```bash
 # Ubuntu / Debian
@@ -50,65 +47,66 @@ sudo pacman -S --needed git curl ca-certificates unzip
 sudo dnf install -y git curl ca-certificates unzip
 ```
 
-Next, install **Miniforge** (includes `conda` and `mamba`, configured for `conda-forge` by default, with no `sudo` required):
+Install **Miniforge** (includes `conda` and `mamba`, configured for `conda-forge`, no `sudo` needed):
 
 ```bash
 curl -L -O "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-$(uname -m).sh"
 bash "Miniforge3-Linux-$(uname -m).sh"
 ```
 
-Accept the prompt to initialize your shell (or run `~/miniforge3/bin/conda init`), open a new terminal, and verify:
+Accept the shell initialization prompt, open a new terminal, and **verify**:
 
 ```bash
-conda --version
+conda --version    # or: mamba --version / micromamba --version
 ```
 
-If you prefer **Micromamba** on a minimal server or HPC node, follow the official [Micromamba installation guide](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) and verify `micromamba --version`. Using Miniforge or Micromamba keeps all Python packages isolated from `/usr/bin/python3`, avoiding Ubuntu 24.04+ PEP 668 `externally-managed-environment` errors and bundling `tk` so the pre-flight GUI works without `python3-tk`.
+Using Miniforge or Micromamba avoids Ubuntu 24.04+ PEP 668 `externally-managed-environment` errors and bundles `tk` so the `semi-auto` pre-flight GUI works without system `python3-tk`.
 
 ---
 
-## 4. Step 1: Clone the Repository
+## Step 1: Clone the Repository
 
 ```bash
 git clone https://github.com/Yashandyash30/Photometry_pipeline.git
 cd Photometry_pipeline
 ```
 
-To pin to a specific tagged release instead of the latest `master` commit:
+To check out a tagged release instead of `master`:
 
 ```bash
 git checkout v1.1-portable
 ```
 
----
-
-## 5. Step 2: Run the Rootless Installer (`scripts/install.sh`)
-
-Preview what the installer will do before modifying anything:
+**Verify:**
 
 ```bash
-bash scripts/install.sh --with-autophot --dry-run
+ls scripts/install.sh scripts/download_catalogs.py envs/environment.yml
 ```
 
-Then run either the recommended full install (Core + Stages 1 to 4 + Stage 5b AutoPhOT) or Core-only:
+---
+
+## Step 2: Run the Rootless Installer (`scripts/install.sh`)
+
+Running `scripts/install.sh` satisfies four `photpipe doctor` checks automatically:
+1. Creates or updates `astro_photometry` from `envs/environment.yml` and runs `pip install --no-deps -e .`.
+2. Installs headless `astap_cli` into `~/.local/bin/astap_cli` on `x86_64` Linux (unless `--skip-astap` is passed or `astap` is already present).
+3. Writes or merges `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` (eliminating the `machine/site.yaml` fallback `WARN` while preserving any existing custom keys).
+4. With `--with-autophot`, also creates or updates the isolated `autophot` (Stage `5b`) environment.
+
+Preview first with `--dry-run`, then run the installer (safe to re-run; existing environments are updated in place):
 
 ```bash
-# Recommended: Core + Pre-photometry (Stages 1 to 4) + AutoPhOT (Stage 5b)
+# Preview planned commands
+bash scripts/install.sh --with-autophot --dry-run
+
+# Standard install (Core + Stages 1 to 4 + Stage 5b AutoPhOT)
 bash scripts/install.sh --with-autophot
 
-# Minimal: Core + Pre-photometry (Stages 1 to 4) only
+# Core + Stages 1 to 4 only (skip AutoPhOT)
 bash scripts/install.sh
 ```
 
-What `scripts/install.sh` does:
-1. Creates or updates `astro_photometry` from `envs/environment.yml` (Python 3.11, `numpy`, `scipy`, `astropy`, `matplotlib`, `photutils`, `astroquery`, `astroalign`, `astroscrappy`, `ccdproc`, `tk`, `astrometry` / `solve-field`, CLI packages, and editable `photpipe`).
-2. When `--with-autophot` is passed, creates or updates the isolated `autophot` environment from `envs/environment-autophot.yml` (Python 3.12, `astromatic-source-extractor`, `astromatic-scamp`, `astromatic-swarp`, `fftw`, `pyfftw`, `numba`, `autophot==1.5.14`, `sfft==1.7.3`, `sip_tpv==1.1`).
-3. On `x86_64` Linux, downloads headless `astap_cli` into `~/.local/bin/astap_cli` if neither `astap_cli` nor `astap` is already installed (pass `--skip-astap` to skip this step).
-4. Writes or merges detected paths into `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` while preserving any existing custom keys.
-
-### Manual Conda alternative
-
-If you prefer creating environments directly without the shell wrapper:
+### Manual Conda fallback
 
 ```bash
 conda env create -f envs/environment.yml
@@ -117,56 +115,204 @@ pip install --no-deps -e .
 conda env create -f envs/environment-autophot.yml   # optional (Stage 5b)
 ```
 
+**Verify:**
+
+```bash
+ls -la "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe/machine.yaml" "$HOME/.local/bin/astap_cli"
+```
+
 ---
 
-## 6. Step 3: Download Astrometry Catalogs (`scripts/download_catalogs.py`)
+## Step 3: Activate the Environment
 
-Plate solving (Stage 4) needs an ASTAP star database, Astrometry.net index files, or both. Catalogs are stored in `~/.local/share/photpipe/` (outside the git repository).
-
-Preview the planned downloads first:
+Activate `astro_photometry` (no manual symlinks needed):
 
 ```bash
-conda activate astro_photometry
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --dry-run
+conda activate astro_photometry   # or: mamba activate astro_photometry / micromamba activate astro_photometry
 ```
 
-Then download the catalogs matching your telescope field of view:
+If activation fails in a fresh Fish, Zsh, or Bash shell (`CondaError: Run 'conda init'`), initialize your shell once and open a new terminal:
 
 ```bash
-# Narrow-FOV 1m to 4m class imagers (~5' to 15' FOV, e.g. 3.6m DOT or 1.3m DFOT)
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10
-
-# Medium/wide-FOV telescopes (~30' to 60' FOV)
-python scripts/download_catalogs.py --astap-db d50 --fov-arcmin 40
-
-# Skip ASTAP (Astrometry.net indices only), or force re-download of existing catalogs
-python scripts/download_catalogs.py --astap-db none --fov-arcmin 10
-python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --force
+conda init bash        # or: conda init zsh / conda init fish
+# For Micromamba or Mamba: mamba shell init --shell fish
 ```
 
-Both `scripts/install.sh` and `scripts/download_catalogs.py` work from any current working directory when invoked by path. Existing files are skipped automatically unless `--force` is passed.
+Or run any command without touching your shell config:
 
-ASTAP database guide:
-- `d80` (~1.13 GiB): deep catalog (80M stars), recommended for small fields (<15').
-- `d50` (~859 MiB): balanced catalog (50M stars) for medium fields (15' to 45').
-- `d20` (~381 MiB): fast catalog (20M stars) for wide fields (>45').
+```bash
+mamba run -n astro_photometry photpipe doctor   # or: conda run / micromamba run
+```
 
-Using `--fov-arcmin` downloads only the 4200-series Astrometry.net quad scales relevant to your camera instead of the entire ~30 GB sky archive. Use `--data-dir <path>` if you want to store catalogs on a shared scratch volume.
+**Verify:**
 
-### Optional: Online `nova.astrometry.net` API key
+```bash
+which photpipe
+```
 
-Local `ASTAP` and `solve-field` run first and work completely offline. If you want optional online fallback via `nova.astrometry.net`, configure an API key (never stored in `machine.yaml` or `site.yaml`):
+---
+
+## Step 4: Download Local Plate-Solving Catalogs (`scripts/download_catalogs.py`)
+
+Catalogs install into `~/.local/share/photpipe/` (outside the git repository). Both `scripts/install.sh` and `scripts/download_catalogs.py` work from any working directory when invoked by path.
+
+### Choose a catalog profile
+
+| Profile | Command | Download Size | Recommended When |
+| :--- | :--- | :--- | :--- |
+| **Option A: Minimal (Recommended to start)** | `python scripts/download_catalogs.py --profile minimal --astap-db d80` | ~1.13 GiB (`d80`), ~859 MiB (`d50`), ~381 MiB (`d20`) | Fast setup; local ASTAP solves most fields in <1 s (`d80` for <15' FOV, `d50` for 15' to 45', `d20` for >45') |
+| **Option B: Full Offline** | `python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10` | ~10 to 13 GiB at 10' FOV (~15 GB free recommended) | Offline backup with both ASTAP and local `solve-field` (`4202` ~4.8 GiB, `4203` ~2.5 GiB, `4204` ~1.3 GiB, `4205` ~0.65 GiB, plus D80 ~1.13 GiB) |
+| **Option C: Astrometry.net Only** | `python scripts/download_catalogs.py --profile astrometry-only --fov-arcmin 10` | ~9.3 GiB at 10' FOV | ASTAP is already installed and you only want `solve-field` index tiles |
+
+### Preview and check progress anytime
+
+```bash
+# Preview URLs, sizes, and complete/partial/pending counts without downloading
+python scripts/download_catalogs.py --profile minimal --astap-db d80 --dry-run
+python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10 --dry-run
+
+# Inspect installed catalogs and partial .part files (read-only, no network)
+python scripts/download_catalogs.py --status --fov-arcmin 10
+```
+
+### Pause, Resume Later, and Upgrade Minimal to Full
+
+- **Safe pause:** Press `Ctrl+C` at any time. `download_catalogs.py` flushes and keeps the open `.part` file plus all completed `.fits` tiles, prints the exact resume command, and exits cleanly (status `130`).
+- **Resume an interrupted download:** Re-run the exact same command. Existing ASTAP files and valid `index-*.fits` tiles are skipped automatically, and any `.part` file resumes via HTTP `Range` (`206 Partial Content`) from its saved byte offset:
+  ```bash
+  python scripts/download_catalogs.py --profile minimal --astap-db d80
+  # or:
+  python scripts/download_catalogs.py --profile full --astap-db d80 --fov-arcmin 10
+  ```
+- **Upgrade later from `minimal` to `full`:** Run the `--profile full` command (or `--profile astrometry-only --fov-arcmin 10`). Already-extracted ASTAP D80 files are skipped automatically without re-downloading 1.13 GiB.
+- **Force clean re-download:** Pass `--force` to clear stale `.part` files and re-download everything.
+- **Manual `curl` resume fallback (if a SourceForge mirror drops repeatedly):**
+  ```bash
+  curl -fSL -C - -A "curl/8.0" \
+    "https://sourceforge.net/projects/astap-program/files/star_databases/d80_star_database.deb/download" \
+    -o "$HOME/.local/share/photpipe/astap/d80_star_database.deb.part"
+  ```
+  Then re-run `python scripts/download_catalogs.py --profile minimal --astap-db d80` to finish and extract it.
+
+**Verify (zero missing files and zero leftover `.part` files):**
+
+```bash
+python scripts/download_catalogs.py --status --fov-arcmin 10
+```
+
+---
+
+## Step 5: Zero-`WARN` Checkpoint (`photpipe doctor`)
+
+Run `photpipe doctor`:
+
+```bash
+photpipe doctor
+```
+
+After completing Steps 0 through 4 (`minimal` or `full`), **`Config` and every `Required` row pass with zero `WARN`s** (with `minimal`, `ASTAP + Star DB` is `PASS` and `solve-field + indices` shows `WARN` only until you add Astrometry.net indices; with `full`, every `Required` row is `PASS`):
+
+```text
+Section          Check                          Status    Details
+Config           machine/site.yaml              PASS      ~/.config/photpipe/machine.yaml (source=xdg)
+Required         Core Python Env                PASS      .../envs/astro_photometry/bin/python | pkgs OK
+Required         tkinter (GUI)                  PASS      Tk 8.6 (semi-auto pre-flight GUI ready)
+Required         ASTAP + Star DB                PASS      bin=.../astap_cli | db=.../astap (1476 files: D80)
+Required         solve-field + indices          PASS      bin=.../solve-field | image2pnm OK | indices=156
+Required         Display / Headless             PASS      DISPLAY=... (or INFO on headless SSH)
+Optional: 5b     AutoPhOT (Stage 5b)            OPTIONAL  Not configured (or PASS if --with-autophot used)
+Optional: PyRAF  Env: pyraf                     OPTIONAL  Stages 1 & 3 work out of the box via pure-Python
+Optional: 5a     DAOPHOT / ALLSTAR              OPTIONAL  Not installed (optional; setup via setup_daophot.sh)
+Optional: 5a     Container Runtime              INFO      arch=x86_64, ...
+Optional         Online Astrometry.net API Key  OPTIONAL  not configured (local ASTAP/solve-field work offline)
+```
+
+### If you see a `WARN` or `FAIL`
+
+| Row | Fix |
+| :--- | :--- |
+| `machine/site.yaml` (`WARN`) | Re-run Step 2 (`bash scripts/install.sh`) to generate `~/.config/photpipe/machine.yaml` |
+| `ASTAP + Star DB` (`WARN`) | Confirm `~/.local/bin/astap_cli` from Step 2 and run Step 4 (`--profile minimal --astap-db d80`) |
+| `solve-field + indices` (`WARN` / `FAIL`) | Run Step 4 with `--profile astrometry-only --fov-arcmin 10` (or rely on ASTAP if `ASTAP + Star DB` is `PASS`) |
+| `tkinter (GUI)` (`WARN`) | Run `conda install -n astro_photometry -c conda-forge tk` |
+
+---
+
+## Optional Add-ons
+
+### Optional A: AutoPhOT (Stage `5b`)
+
+If you skipped `--with-autophot` in Step 2, add it anytime:
+
+```bash
+bash scripts/install.sh --with-autophot
+photpipe doctor
+```
+
+### Optional B: Standalone DAOPHOT II (Stage `5a`, BYO `dao2.zip`, `x86_64` only)
+
+DAOPHOT II is licensed by Peter Stetson, so this repository does not bundle `dao2.zip` or bake proprietary binaries into container images. `templates/opt/{daophot,photo,allstar}.opt` are already included in this repo, and no `~/.bashrc` aliases are required.
+
+Install Podman + Distrobox for `--backend distrobox`:
+
+```bash
+# Ubuntu 24.04+
+sudo apt update && sudo apt install -y podman distrobox
+# Arch / CachyOS / Manjaro
+sudo pacman -S --needed podman distrobox
+# Fedora
+sudo dnf install -y podman distrobox
+```
+
+Check `/etc/subuid` and Ubuntu 24.04+ AppArmor userns before creating a Distrobox container:
+
+```bash
+grep "^$USER:" /etc/subuid /etc/subgid
+cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo "not restricted"
+```
+
+If `/etc/subuid` has no entry for `$USER`, run `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"` and log out/in. On Ubuntu 24.04+, if `apparmor_restrict_unprivileged_userns` is `1` and rootless Podman fails, enable a rootless Podman AppArmor profile or use `--backend apptainer`.
+
+Run `scripts/setup_daophot.sh` for your backend:
+
+```bash
+# Arch / CachyOS / Fedora / Immutable / Ubuntu 24.04+ (ubuntu:22.04 Distrobox)
+bash scripts/setup_daophot.sh --backend distrobox --dao2-zip /path/to/dao2.zip
+
+# Ubuntu 22.04 LTS native i386 (no container needed)
+bash scripts/setup_daophot.sh --backend native --dao2-zip /path/to/dao2.zip
+
+# HPC / Apptainer (.sif built from containers/Containerfile; pass --build-arg WITH_DS9=1 to include saods9)
+podman build -t photpipe-daophot:22.04 -f containers/Containerfile .
+apptainer build ~/.local/share/photpipe/photpipe-daophot.sif containers-storage:localhost/photpipe-daophot:22.04
+bash scripts/setup_daophot.sh --backend apptainer \
+  --sif ~/.local/share/photpipe/photpipe-daophot.sif \
+  --dao2-zip /path/to/dao2.zip
+
+# Adopt an existing working Distrobox container
+bash scripts/setup_daophot.sh --backend adopt --container <existing-box-name>
+```
+
+Pass `--debs-dir /path/to/debs` for offline `gcc-3.4-base_3.4.6-6ubuntu5_i386.deb` + `libg2c0_3.4.6-6ubuntu5_i386.deb` installs (`--skip-sha256` opts out of SHA-256 verification with a warning). Re-run `photpipe doctor` to confirm `DAOPHOT / ALLSTAR` and `Container Runtime` pass.
+
+### Optional C: Legacy PyRAF
+
+Stages 1 and 3 run PyRAF-free via `preproc.backend: auto` / `python`. Only set `preproc.backend: pyraf` (or `--preproc-backend pyraf`) if you maintain a separate `pyraf` environment (`envs.pyraf_python` in `machine.yaml` or `PHOTPIPE_PYRAF_PYTHON`). Avoid spaces in working-directory paths when using PyRAF.
+
+### Optional D: Online `nova.astrometry.net` API Key
+
+Local `ASTAP` and `solve-field` run first and work offline. To enable optional online fallback via `nova.astrometry.net` (never stored in `machine.yaml` or `site.yaml`):
 
 ```bash
 # Interactive hidden prompt (saves to OS keyring, or falls back to chmod 600 ~/.astropy/config/astroquery.cfg)
 photpipe configure-astrometry-key
 
-# Explicit storage target, status check (never prints the key), or removal
+# Explicit storage, status check (never prints the key), or removal
 photpipe configure-astrometry-key --storage config
 photpipe configure-astrometry-key --status
 photpipe configure-astrometry-key --clear
 
-# Headless / HPC / CI alternative via environment variable
+# Headless / HPC / CI alternative
 export PHOTPIPE_ASTROMETRY_API_KEY="<your-key>"
 ```
 
@@ -174,292 +320,68 @@ Privacy note: even with `publicly_visible='n'` and source-list upload (`force_im
 
 ---
 
-## 7. Step 4: Activate the Environment and Verify (`photpipe doctor`)
-
-Activate the core environment (no manual symlinks required):
-
-```bash
-conda activate astro_photometry   # or: micromamba activate astro_photometry
-which photpipe
-photpipe doctor
-```
-
-If `conda activate` reports that your shell is not initialized (common in Fish, Zsh, or freshly installed Bash), run the shell init once and open a new terminal:
-
-```bash
-conda init bash        # or: conda init zsh / conda init fish
-# (For Micromamba/Mamba: micromamba shell init --shell fish)
-```
-
-Or run any command without modifying your shell config:
-
-```bash
-mamba run -n astro_photometry photpipe doctor   # or: conda run / micromamba run
-```
-
-`photpipe doctor` groups checks into five sections:
-- **Config:** Shows which `machine.yaml` or `site.yaml` file was loaded and its source (`explicit`, `env`, `xdg`, `repo_site`, or fallback).
-- **Required:** Verifies the `Core Python Env` (including `ccdproc`, `astroalign`, `astroscrappy`), `tkinter (GUI)`, `ASTAP + Star DB`, `solve-field + indices` (including `image2pnm` importability), and `Display / Headless`.
-- **Optional: 5b:** Verifies `AutoPhOT Python Env` (`autophot`, `sfft`, `sip_tpv`) and `AutoPhOT Binaries` (`source-extractor`/`sex`, `scamp`, `swarp`) when installed; prints `OPTIONAL` if you skipped `--with-autophot`.
-- **Optional: PyRAF & Optional: 5a:** Reports `Env: pyraf`, `DAOPHOT / ALLSTAR`, `Container Runtime`, and `OPT Templates`. Any optional engine you did not install prints `OPTIONAL` or `INFO` rather than `FAIL`.
-- **Dev:** Reports `jupytext` (only needed if you edit `stages/stage*.py` and sync notebooks).
-
-Every `FAIL` or `WARN` prints a suggested fix command below the table.
-
----
-
-## 8. Step 5 (Optional): Install Standalone DAOPHOT II (`5a`)
-
-Standalone DAOPHOT II is distributed under Peter Stetson's license, so this repository does not bundle `dao2.zip` binaries or bake them into container images. If you want Stage 5a, obtain your own `dao2.zip` bundle (`daophot`, `allstar`, `ndaomatch`, `ndaomaster`).
-
-Why `ubuntu:22.04` is used: classic pre-compiled `dao2.zip` binaries are 32-bit `i386` executables linked against legacy GCC 3.4 Fortran (`libg2c.so.0`) and `libncurses5:i386`. Ubuntu 22.04 still provides `libc6:i386` and `libncurses5:i386` directly, and accepts the two legacy `i386` `.deb` packages (`gcc-3.4-base_3.4.6-6ubuntu5_i386.deb` and `libg2c0_3.4.6-6ubuntu5_i386.deb`). You do not need any `~/.bashrc` aliases or manual `.opt` setup: `templates/opt/{daophot,photo,allstar}.opt` are already included in the repository.
-
-### Container prerequisites (for `--backend distrobox`)
-
-Install Podman and Distrobox on your host:
-
-```bash
-# Ubuntu 24.04+
-sudo apt update && sudo apt install -y podman distrobox
-
-# Arch / CachyOS / Manjaro
-sudo pacman -S --needed podman distrobox
-
-# Fedora
-sudo dnf install -y podman distrobox
-```
-
-Check rootless `/etc/subuid` and Ubuntu 24.04+ AppArmor user-namespace restrictions before running Distrobox:
-
-```bash
-grep "^$USER:" /etc/subuid /etc/subgid
-cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo "not restricted"
-```
-
-If `/etc/subuid` has no entry for your user:
-
-```bash
-sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
-```
-
-Log out and back in for the new subuid range to take effect. On Ubuntu 24.04+, if `apparmor_restrict_unprivileged_userns` prints `1` and rootless Podman fails, configure an AppArmor profile for rootless Podman or use `--backend apptainer`.
-
-### Run `scripts/setup_daophot.sh`
-
-Preview any command first with `--dry-run`:
-
-```bash
-# 1. Distrobox (ubuntu:22.04) — recommended on Arch, CachyOS, Fedora, immutable distros, and Ubuntu 24.04+
-bash scripts/setup_daophot.sh --backend distrobox --dao2-zip /path/to/dao2.zip
-
-# 2. Native i386 (Ubuntu 22.04 LTS only — no container required)
-bash scripts/setup_daophot.sh --backend native --dao2-zip /path/to/dao2.zip
-
-# 3. HPC / Apptainer (.sif image)
-# Optional: pre-build from containers/Containerfile (add --build-arg WITH_DS9=1 to include saods9)
-podman build -t photpipe-daophot:22.04 -f containers/Containerfile .
-apptainer build ~/.local/share/photpipe/photpipe-daophot.sif containers-storage:localhost/photpipe-daophot:22.04
-bash scripts/setup_daophot.sh --backend apptainer \
-  --sif ~/.local/share/photpipe/photpipe-daophot.sif \
-  --dao2-zip /path/to/dao2.zip
-
-# 4. Adopt an existing working Distrobox container without rebuilding
-bash scripts/setup_daophot.sh --backend adopt --container <existing-box-name>
-```
-
-Offline and checksum options:
-- `--debs-dir /path/to/debs`: use local copies of `gcc-3.4-base_3.4.6-6ubuntu5_i386.deb` and `libg2c0_3.4.6-6ubuntu5_i386.deb` instead of downloading from `old-releases.ubuntu.com`.
-- `--skip-sha256`: skip SHA-256 verification on the legacy `.deb` packages (prints a warning; use only as a last resort if an upstream mirror changes).
-
-`scripts/setup_daophot.sh` unpacks both flat (`daophot`) and nested (`dao2/dao2/daophot`) zip layouts into `~/.local/share/photpipe/daophot/` (or `--bin-dir`), runs a live non-interactive STDIN smoke test with `templates/opt/*.opt`, and merges `daophot.*` into `~/.config/photpipe/machine.yaml`.
-
-Verify Stage 5a afterward:
+## First Reduction Quick Start
 
 ```bash
 conda activate astro_photometry
-photpipe doctor
+
+# Interactive hub (init, run/resume, classify, doctor, exit)
+photpipe
+
+# Or non-interactive CLI examples:
+photpipe run --config run_config.yaml --dry-run
+photpipe run --config run_config.yaml --filters all --steps 1,2,3,4,5b --preproc-backend python --mode auto
+photpipe run --config run_config.yaml --steps 1,2,3,4,both --mode semi-auto
+photpipe run --config run_config.yaml --steps 5a,5b --input-image /path/to/target_{filter}_wcs.fits --mode auto
+photpipe run --config run_config.yaml --steps 5a --science-mode unresolved_galaxy --force
 ```
 
-Confirm that `DAOPHOT / ALLSTAR` and `Container Runtime` both show `PASS`.
+`semi-auto` opens the `tkinter` Pre-Flight Config & FITS Header Inspector (with hover tooltips and live `Effective GAIN` / `DAOPHOT RE (ADU)` preview) and falls back automatically to a terminal prompt over headless SSH. `auto` runs unattended and writes logs under `<work_dir>/<filter>/logs/`.
 
 ---
 
-## 9. Step 6 (Optional): Legacy PyRAF Notes
-
-Stages 1 and 3 run completely PyRAF-free when `preproc.backend` is `python` or `auto` (on any machine without PyRAF). You only need a separate `pyraf` Conda environment if you explicitly set `preproc.backend: pyraf` (or `--preproc-backend pyraf`) to run IRAF `zerocombine`, `flatcombine`, `ccdproc`, and `imcombine`. If you already have a `pyraf` environment, point `envs.pyraf_python` in `~/.config/photpipe/machine.yaml` (or set `PHOTPIPE_PYRAF_PYTHON`) to its Python binary. Note that IRAF CL splits paths on whitespace, so avoid spaces in working-directory paths when using the PyRAF backend.
-
----
-
-## 10. Step 7: Machine Configuration Reference
-
-`photpipe` resolves machine-local configuration in this precedence order:
+## Machine Configuration Precedence
 
 1. `--site <path>` CLI flag
 2. `$PHOTPIPE_SITE_CONFIG`
 3. `${XDG_CONFIG_HOME:-~/.config}/photpipe/machine.yaml` (recommended; managed by `install.sh` and `setup_daophot.sh`)
-4. `<repo>/config/site.yaml` (legacy repo-local file, gitignored)
+4. `<repo>/config/site.yaml` (legacy repo-local override, gitignored)
 5. Built-in defaults plus `PATH` and `~/.local/share/photpipe/` auto-discovery
 
-### Annotated `~/.config/photpipe/machine.yaml`
-
-```yaml
-envs:
-  conda_exe: "mamba"                          # micromamba | mamba | conda
-  astro_env: "astro_photometry"
-  autophot_env: "autophot"
-  pyraf_env: "pyraf"
-  astro_python: null                          # optional direct path; falls back to active sys.executable
-  autophot_python: null                       # optional direct path to autophot env python
-  pyraf_python: null                          # optional direct path to pyraf env python
-
-astrometry:
-  astap_bin: null                             # null = auto-discover astap_cli -> astap
-  astap_db_dir: null                          # null = auto-discover ~/.local/share/photpipe/astap -> /opt/astap
-  solve_field_bin: "solve-field"
-  astrometry_index_dir: null                  # null = auto-discover ~/.local/share/photpipe/astrometry_indices
-  astrometry_net_api_key: null                # optional; falls back to ASTROMETRY_API_KEY
-
-daophot:
-  backend: "auto"                             # auto | distrobox | apptainer | native | custom
-  container_name: "photpipe-daophot"
-  sif_path: null                              # Apptainer .sif path for HPC
-  bin_dir: null                               # null = ~/.local/share/photpipe/daophot
-  daophot_bin: "daophot"
-  allstar_bin: "allstar"
-  opt_template_dir: "templates/opt"
-```
-
-### Environment-variable overrides
-
-| Variable | Overrides |
-| :--- | :--- |
-| `PHOTPIPE_SITE_CONFIG` | Active machine config path |
-| `PHOTPIPE_CONDA_EXE` | `envs.conda_exe` |
-| `PHOTPIPE_ASTRO_PYTHON` / `PHOTPIPE_AUTOPHOT_PYTHON` / `PHOTPIPE_PYRAF_PYTHON` | Direct Python binary for each env role |
-| `PHOTPIPE_PREPROC_BACKEND` | Stages 1 and 3 backend (`auto`, `python`, `pyraf`) |
-| `PHOTPIPE_ASTAP_BIN` / `PHOTPIPE_ASTAP_DB_DIR` | `astrometry.astap_bin` / `astap_db_dir` |
-| `PHOTPIPE_SOLVE_FIELD_BIN` / `PHOTPIPE_ASTROMETRY_INDEX_DIR` | `astrometry.solve_field_bin` / `astrometry_index_dir` |
-| `PHOTPIPE_ASTROMETRY_API_KEY` | Optional `nova.astrometry.net` API key (env > keyring > `~/.astropy/config/astroquery.cfg`; not stored in `machine.yaml`) |
-| `PHOTPIPE_DAOPHOT_BACKEND` / `PHOTPIPE_DAOPHOT_CONTAINER` / `PHOTPIPE_DAOPHOT_SIF` | Stage 5a backend, Distrobox name, Apptainer `.sif` |
-| `PHOTPIPE_DAOPHOT_BIN_DIR` / `PHOTPIPE_DAOPHOT_BIN` / `PHOTPIPE_ALLSTAR_BIN` / `PHOTPIPE_OPT_TEMPLATE_DIR` | Stage 5a binary directory, executable paths, `.opt` template dir |
+Key environment-variable overrides: `PHOTPIPE_CONDA_EXE`, `PHOTPIPE_ASTRO_PYTHON`, `PHOTPIPE_AUTOPHOT_PYTHON`, `PHOTPIPE_PYRAF_PYTHON`, `PHOTPIPE_PREPROC_BACKEND`, `PHOTPIPE_ASTAP_BIN`, `PHOTPIPE_ASTAP_DB_DIR`, `PHOTPIPE_SOLVE_FIELD_BIN`, `PHOTPIPE_ASTROMETRY_INDEX_DIR`, `PHOTPIPE_ASTROMETRY_API_KEY`, `PHOTPIPE_DAOPHOT_BACKEND`, `PHOTPIPE_DAOPHOT_CONTAINER`, `PHOTPIPE_DAOPHOT_SIF`, `PHOTPIPE_DAOPHOT_BIN_DIR`, `PHOTPIPE_DAOPHOT_BIN`, `PHOTPIPE_ALLSTAR_BIN`, `PHOTPIPE_OPT_TEMPLATE_DIR`.
 
 ---
 
-## 11. Step 8: Run Your First Reduction End-to-End
-
-From a directory containing raw FITS frames (or anywhere with `--config`):
+## Updating, Tests, and Uninstalling
 
 ```bash
-conda activate astro_photometry
+# Update code & editable package
+cd Photometry_pipeline && git pull
+conda activate astro_photometry && pip install --no-deps -e .
 
-# Option A: Open the interactive hub (init, run/resume, classify, doctor, exit)
-photpipe
-
-# Option B: Create a run_config.yaml interactively
-photpipe init
-
-# Option C: Resume or re-run an existing pipeline with per-filter status
-photpipe run -i
-```
-
-### Non-interactive CLI examples
-
-```bash
-# Dry-run to inspect the resolved execution plan
-photpipe run --config run_config.yaml --dry-run
-
-# Full pipeline across all detected filters (pure-Python Stages 1 to 4 + AutoPhOT 5b)
-photpipe run --config run_config.yaml --filters all --steps 1,2,3,4,5b --preproc-backend python --mode auto
-
-# Run Stages 1 to 4 + both DAOPHOT (5a) and AutoPhOT (5b) in semi-auto mode
-photpipe run --config run_config.yaml --steps 1,2,3,4,both --mode semi-auto
-
-# Run photometry directly on an already-reduced, WCS-calibrated external FITS image
-photpipe run --config run_config.yaml --steps 5a,5b --input-image /path/to/target_{filter}_wcs.fits --mode auto
-
-# Re-run Stage 5a in unresolved_galaxy mode even if outputs exist
-photpipe run --config run_config.yaml --steps 5a --science-mode unresolved_galaxy --force
-```
-
-### `semi-auto` vs `auto` mode
-
-- **`semi-auto`:** Opens the `tkinter` Pre-Flight Config & FITS Header Inspector before Pre-photometry and before Photometry (showing hover tooltips, live `Effective GAIN`, `Effective RDNOISE`, and `DAOPHOT RE (ADU)` previews) plus interactive Matplotlib review plots. Over headless SSH (`DISPLAY` and `WAYLAND_DISPLAY` unset), the pre-flight inspector falls back automatically to a terminal summary prompt.
-- **`auto`:** Runs unattended from start to finish and tees all stdout/stderr into `<work_dir>/<filter>/logs/`.
-
-### Output directory layout
-
-```text
-<work_dir>/
-├── frames_manifest.yaml                  # Classified frame manifest (mixed_night layout)
-├── shared_bias/                          # Shape-matched MasterBias reused across bands
-├── autophot_direct/                      # AutoPhOT staged inputs (or autophot_subtract/)
-├── autophot_direct_REDUCED/              # AutoPhOT CSV, plots, and *_autophot_report.md
-└── <filter>/
-    ├── run_config.yaml
-    ├── 01_preproc/                       # MasterBias, MasterFlat, NormMasterFlat, BPM, fb_*.fits
-    ├── 02_cosmic_ray/                    # cfb_*.fits
-    ├── 03_stack/                         # <target>_<filter>_stack.fits
-    ├── 04_astrometry/                    # <target>_<filter>_wcs.fits + finding chart PNG/PDF
-    ├── 05_photometry/<science_mode>/     # grb | unresolved_galaxy | resolved_galaxy
-    │   ├── work/                         # DAOPHOT intermediates
-    │   └── output/                       # *_pipeline.log, *_summary.json, *_report.md, fwhm/, zero_point/, photometry/
-    └── logs/
-```
-
----
-
-## 12. Step 9: Updating, Running Tests, and Uninstalling
-
-### Updating
-
-```bash
-cd Photometry_pipeline
-git pull
-# Re-run install.sh if dependencies changed (or refresh the editable package only):
-conda activate astro_photometry
-pip install --no-deps -e .
-```
-
-### Running the unit test suite and syncing notebooks
-
-```bash
-conda activate astro_photometry
+# Run full unit test suite (and sync notebooks after editing stages/stage*.py)
 python -m unittest discover -s tests -v
-
-# Contributors editing stages/stage*.py: sync paired notebooks (outputs stripped)
 jupytext --sync stages/stage*.py
-```
 
-### Uninstalling
-
-Remove the components you installed:
-
-```bash
-# Conda environments
+# Uninstall
 conda env remove -n astro_photometry
 conda env remove -n autophot              # if installed
-
-# User config, catalogs, and unpacked dao2 binaries
-rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe"
-rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/photpipe"
-rm -f "$HOME/.local/bin/astap_cli"        # if installed by install.sh
-
-# Optional Distrobox container
-distrobox rm --force photpipe-daophot
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/photpipe" "${XDG_DATA_HOME:-$HOME/.local/share}/photpipe" "$HOME/.local/bin/astap_cli"
+distrobox rm --force photpipe-daophot     # if created
 ```
 
 ---
 
-## 13. Step 10: Troubleshooting
+## Troubleshooting
 
-| Problem | Cause | Solution |
+| Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| `photpipe: command not found` | Core Conda env is not active | Run `conda activate astro_photometry` (or `micromamba activate astro_photometry`) |
-| `error: externally-managed-environment` (PEP 668) on Ubuntu 24.04+ | Running `pip` against system `/usr/bin/python3` | Always install via `bash scripts/install.sh` or inside the `astro_photometry` Conda env |
-| Distrobox / Podman fails on Ubuntu 24.04+ | Kernel sets `apparmor_restrict_unprivileged_userns=1` | Enable a rootless Podman AppArmor profile, or use `--backend apptainer` for Stage 5a |
-| `subuid=MISSING` in `photpipe doctor` | Missing user range in `/etc/subuid` or `/etc/subgid` | Run `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"` and log out/in |
-| Headless SSH (`DISPLAY=unset`) or missing `tkinter` | No X11/Wayland server or missing `tk` package | Run with `--mode auto` (or use `semi-auto` terminal fallback); install `tk` via `conda install -c conda-forge tk` |
-| `libg2c.so.0`, `libncurses.so.5`, `ld-linux.so.2`, or `exec format error` in Stage 5a | Missing 32-bit `i386` runtime libraries, or running on non-`x86_64` (ARM) host | On `x86_64`, re-run `bash scripts/setup_daophot.sh --dao2-zip <path>`; on `aarch64`, use Stage 5b (AutoPhOT) |
-| `ASTAP + Star DB` or `solve-field + indices` warning, or `image2pnm` error | Star catalogs missing or `solve-field` invoked outside env | Run `python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10` and check `photpipe doctor` |
-| `preproc.backend='pyraf'` fails with PyRAF not found | Explicit `pyraf` backend requested without a PyRAF env | Pass `--preproc-backend python` or set `preproc.backend: auto` in `run_config.yaml` |
-| Changes in `config/site.yaml` seem ignored | `~/.config/photpipe/machine.yaml` takes precedence over repo `config/site.yaml` | Edit `~/.config/photpipe/machine.yaml` (or pass `--site <path>`) and verify active path with `photpipe doctor` |
+| `Compressed file ended before the end-of-stream marker was reached` | Interrupted/truncated archive download | Re-run `python scripts/download_catalogs.py --profile minimal --astap-db d80` (HTTP Range resumes `.part` and verifies `Content-Length` before extracting), or pass `--force` |
+| `CondaError: Run 'conda init' before 'conda activate'` | Fresh Bash/Zsh/Fish shell not initialized | Run `conda init fish` (or `bash`/`zsh`) and open a new terminal, or use `mamba run -n astro_photometry photpipe doctor` |
+| `solve-field + indices` shows partial count (e.g. `indices=18`) | Interrupted full catalog download | Check `python scripts/download_catalogs.py --status --fov-arcmin 10` and resume with `--profile astrometry-only --fov-arcmin 10` |
+| `machine/site.yaml` shows `WARN` (fallback) or `astap_cli` missing | Skipped `scripts/install.sh` | Run `bash scripts/install.sh` (safe to re-run; writes `~/.config/photpipe/machine.yaml` and `~/.local/bin/astap_cli`) |
+| `photpipe: command not found` | Core env not active | Run `conda activate astro_photometry` |
+| `externally-managed-environment` (PEP 668) on Ubuntu 24.04+ | Used system `/usr/bin/python3` `pip` | Install via `bash scripts/install.sh` inside Conda |
+| Distrobox fails on Ubuntu 24.04+ or `subuid=MISSING` | AppArmor `apparmor_restrict_unprivileged_userns=1` or missing `/etc/subuid` | Configure `/etc/subuid` (`usermod --add-subuids`), enable rootless Podman AppArmor profile, or use `--backend apptainer` |
+| `libg2c.so.0`, `libncurses.so.5`, `ld-linux.so.2`, or `exec format error` | Missing 32-bit `i386` runtime or ARM host | On `x86_64`, run `bash scripts/setup_daophot.sh --dao2-zip <path>`; on `aarch64`, use Stage `5b` (AutoPhOT) |
+| `preproc.backend='pyraf'` fails | PyRAF not installed | Pass `--preproc-backend python` or set `preproc.backend: auto` |

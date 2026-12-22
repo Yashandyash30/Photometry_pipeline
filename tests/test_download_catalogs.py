@@ -43,9 +43,23 @@ def _build_synthetic_ar_deb(dest: Path, inner_tar_gz: bytes) -> Path:
 
 
 class _FakeHTTPResp:
-    def __init__(self, body: bytes, content_type: str = "application/octet-stream"):
+    def __init__(
+        self,
+        body: bytes,
+        content_type: str = "application/octet-stream",
+        status: int = 200,
+        content_length: int | None = None,
+        content_range: str = "",
+    ):
         self._buf = io.BytesIO(body)
-        self.headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
+        self.status = status
+        cl = len(body) if content_length is None else content_length
+        self.headers = {"Content-Type": content_type, "Content-Length": str(cl)}
+        if content_range:
+            self.headers["Content-Range"] = content_range
+
+    def getcode(self) -> int:
+        return self.status
 
     def read(self, n: int = -1) -> bytes:
         return self._buf.read(n)
@@ -191,6 +205,130 @@ class TestDownloadCatalogsAndInstall(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertIn("d80_star_database.deb/download", p2.stdout)
         self.assertIn("Astrometry.net", p2.stdout)
+
+    def test_profile_minimal_vs_full_and_upgrade_skips_existing_astap(self):
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("opt/astap/d80_0001.1476", b"star-d80")
+        zip_bytes = zbuf.getvalue()
+        fake_fits = b"SIMPLE  =                    T" + b" " * 2850
+
+        # 1. --profile minimal downloads ASTAP only and skips Astrometry.net
+        data_dir = self.root / "prof_data"
+        with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp(zip_bytes)), \
+             mock.patch.dict(dc.ASTAP_DB_URLS, {"d80": {**dc.ASTAP_DB_URLS["d80"], "filename": "d80_star_database.zip"}}):
+            plan_min = dc.run_download(profile="minimal", data_dir=data_dir)
+        self.assertEqual(plan_min["astap"]["status"], "ok")
+        self.assertIsNone(plan_min["astrometry"])
+        self.assertTrue((data_dir / "astap" / "d80_0001.1476").is_file())
+
+        # 2. Upgrading minimal -> full skips existing ASTAP and downloads only Astrometry.net
+        one_item = [{"series": 4208, "filename": "index-4208.fits", "url": "http://data.astrometry.net/4200/index-4208.fits", "scale_arcmin": (22.0, 30.0)}]
+        seen_urls = []
+
+        def fake_urlopen_full(req, timeout=60):
+            seen_urls.append(req.full_url)
+            return _FakeHTTPResp(fake_fits)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_full), \
+             mock.patch.object(dc, "select_astrometry_index_files", return_value=one_item):
+            plan_full = dc.run_download(profile="full", fov_arcmin=25.0, data_dir=data_dir)
+        self.assertEqual(plan_full["astap"]["status"], "skipped_existing")
+        self.assertEqual(plan_full["astrometry"]["status"], "ok")
+        self.assertEqual(seen_urls, ["http://data.astrometry.net/4200/index-4208.fits"])
+
+    def test_http_206_range_resume_200_restart_and_short_read_retry(self):
+        # Build a valid .zip payload split into two halves
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("opt/astap/d50_0001.1476", b"A" * 512)
+        full_bytes = zbuf.getvalue()
+        mid = len(full_bytes) // 2
+
+        # A. HTTP 206 resume appends second half onto existing .part and extracts cleanly
+        dest = self.root / "resume_206" / "d50_star_database.zip"
+        dest.parent.mkdir(parents=True)
+        part = dest.with_suffix(".zip.part")
+        part.write_bytes(full_bytes[:mid])
+
+        seen_ranges = []
+
+        def fake_206(req, timeout=60):
+            seen_ranges.append(req.get_header("Range"))
+            return _FakeHTTPResp(
+                full_bytes[mid:],
+                status=206,
+                content_length=len(full_bytes) - mid,
+                content_range=f"bytes {mid}-{len(full_bytes) - 1}/{len(full_bytes)}",
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_206):
+            dc.download_file("https://example.invalid/d50.zip", dest, retries=2)
+        self.assertEqual(seen_ranges, [f"bytes={mid}-"])
+        self.assertEqual(dest.read_bytes(), full_bytes)
+        self.assertEqual(dc.extract_astap_archive(dest, self.root / "ext_206"), 1)
+
+        # B. HTTP 200 when Range sent cleanly restarts from byte 0 (no duplicate bytes)
+        dest2 = self.root / "restart_200" / "d50_star_database.zip"
+        dest2.parent.mkdir(parents=True)
+        dest2.with_suffix(".zip.part").write_bytes(full_bytes[:mid])
+        with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp(full_bytes, status=200)):
+            dc.download_file("https://example.invalid/d50.zip", dest2, retries=2)
+        self.assertEqual(dest2.read_bytes(), full_bytes)
+
+        # C. Short/truncated read retains .part and resumes on next retry instead of returning corrupt archive
+        dest3 = self.root / "short_read" / "d50_star_database.zip"
+        dest3.parent.mkdir(parents=True)
+        calls = {"n": 0}
+
+        def fake_short_then_resume(req, timeout=60):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Claims full length but only delivers first half
+                return _FakeHTTPResp(full_bytes[:mid], status=200, content_length=len(full_bytes))
+            self.assertEqual(req.get_header("Range"), f"bytes={mid}-")
+            return _FakeHTTPResp(
+                full_bytes[mid:],
+                status=206,
+                content_length=len(full_bytes) - mid,
+                content_range=f"bytes {mid}-{len(full_bytes) - 1}/{len(full_bytes)}",
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_short_then_resume), \
+             mock.patch("time.sleep"):
+            dc.download_file("https://example.invalid/d50.zip", dest3, retries=3)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(dest3.read_bytes(), full_bytes)
+
+    def test_keyboard_interrupt_preserves_part_and_exits_130(self):
+        data_dir = self.root / "ctrlc_data"
+        part = data_dir / "astap" / f"{dc.ASTAP_DB_URLS['d80']['filename']}.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"partial-bytes-saved")
+
+        with mock.patch.object(dc, "download_file", side_effect=KeyboardInterrupt):
+            rc = dc.main(["--profile", "minimal", "--astap-db", "d80", "--data-dir", str(data_dir)])
+        self.assertEqual(rc, 130)
+        self.assertTrue(part.is_file())
+        self.assertEqual(part.read_bytes(), b"partial-bytes-saved")
+
+    def test_status_reports_partial_series_counts_offline(self):
+        data_dir = self.root / "status_data"
+        idx_dir = data_dir / "astrometry_indices"
+        idx_dir.mkdir(parents=True)
+        valid_fits = b"SIMPLE  =                    T" + b" " * 100
+        for i in range(18):
+            (idx_dir / f"index-4202-{i:02d}.fits").write_bytes(valid_fits)
+        (idx_dir / "index-4202-18.fits.part").write_bytes(b"partial")
+
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("Status must not touch network")):
+            st = dc.inspect_catalog_status(data_dir=data_dir, fov_arcmin=10.0)
+        self.assertEqual(st["astrometry"]["valid_count"], 18)
+        self.assertEqual(st["astrometry"]["by_series"][4202]["done"], 18)
+        self.assertEqual(st["astrometry"]["by_series"][4202]["total"], 48)
+        self.assertEqual(st["astrometry"]["fov"]["done"], 18)
+        self.assertEqual(st["astrometry"]["fov"]["partial"], 1)
+        self.assertEqual(st["astrometry"]["fov"]["remaining"], 156 - 18)
 
 
 if __name__ == "__main__":
