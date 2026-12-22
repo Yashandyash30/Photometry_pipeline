@@ -423,6 +423,18 @@ class TestRuntimeResolver(unittest.TestCase):
         self.assertIn("sip_tpv==1.1", dry_proc.stdout)
         self.assertIn("PIP_CONFIG_FILE=/dev/null", dry_proc.stdout)
 
+    def test_probe_astap_binary_detects_glibc_mismatch(self):
+        fake_err = "/usr/local/bin/astap_cli: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found"
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="", stderr=fake_err)), \
+             mock.patch.object(rt, "detect_host_glibc_version", return_value="2.31"):
+            res = rt.probe_astap_binary("/usr/local/bin/astap_cli")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["glibc_incompatible"])
+        self.assertEqual(res["missing_glibc"], "GLIBC_2.34")
+        self.assertEqual(res["host_glibc"], "2.31")
+        self.assertIn("2.31", res["detail"])
+        self.assertIn("GLIBC_2.34", res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

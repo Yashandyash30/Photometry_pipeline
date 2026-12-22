@@ -108,10 +108,47 @@ class TestAstrometry(unittest.TestCase):
             scale_arcsec=0.64, scale_tolerance=0.15, ra_deg=ra, dec_deg=dec, search_radius_deg=2.0, timeout_sec=120
         )
         self.assertIn("--backend-config", sf_cmd)
+        self.assertIn("--no-plots", sf_cmd)
         self.assertIn("--new-fits", sf_cmd)
         self.assertEqual(sf_cmd[sf_cmd.index("--new-fits") + 1], "/tmp/out.fits")
         self.assertIn("--scale-units", sf_cmd)
         self.assertIn("--cpulimit", sf_cmd)
+        self.assertEqual(sf_cmd[sf_cmd.index("--cpulimit") + 1], "120")
+        self.assertIn("--objs", sf_cmd)
+        self.assertEqual(sf_cmd[sf_cmd.index("--objs") + 1], "200")
+        self.assertIn("--depth", sf_cmd)
+        self.assertEqual(sf_cmd[sf_cmd.index("--depth") + 1], "10,20,30,40,50")
+
+        sf_cmd_custom = astro_mod.build_solve_field_command(
+            "solve-field", "/tmp/in.fits", "/tmp/out.fits", "/tmp/d", "/tmp/astrometry.cfg",
+            timeout_sec=240, max_objs=120, depth="10,20,30"
+        )
+        self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--cpulimit") + 1], "240")
+        self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--objs") + 1], "120")
+        self.assertEqual(sf_cmd_custom[sf_cmd_custom.index("--depth") + 1], "10,20,30")
+
+    def test_astap_glibc_mismatch_skips_cleanly_without_retrying_z(self):
+        in_fits = self.tmp / "stack.fits"
+        _write_fits(in_fits, (494, 494), fits.Header({"GAIN": 4.5}))
+        tmp_dir = self.tmp / "astap_tmp"
+        tmp_dir.mkdir()
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(
+                returncode=1,
+                stdout="",
+                stderr="/home/u/.local/bin/astap_cli: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found",
+            )
+
+        with mock.patch("photpipe.runtime.resolve_astap", return_value={"bin_path": Path("/fake/astap_cli"), "db_dir": Path("/fake/db"), "db_count": 10, "db_tags": ["d80"]}), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod._solve_astap(in_fits, tmp_dir, self.site, 0.1, 2.0, 248.7, 26.5, 60)
+        self.assertEqual(len(calls), 1, "glibc mismatch should abort immediately instead of retrying -z values")
+        self.assertIn("GLIBC_2.34", str(ctx.exception))
+        self.assertIn("falling back", str(ctx.exception))
 
     def test_solve_field_writes_autoindex_in_astrometry_cfg(self):
         in_fits = self.tmp / "stack.fits"

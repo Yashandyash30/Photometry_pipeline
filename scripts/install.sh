@@ -204,6 +204,22 @@ install_astap_cli() {
   fi
 }
 
+probe_astap_glibc() {
+  local bin_path="$1"
+  if [[ "$DRY_RUN" -eq 1 || -z "$bin_path" || ! -x "$bin_path" ]]; then
+    return 0
+  fi
+  local out
+  out="$(QT_QPA_PLATFORM=offscreen "$bin_path" -h 2>&1 || true)"
+  if echo "$out" | grep -qE "GLIBC_[0-9.]+'? not found"; then
+    local host_glibc req_glibc
+    host_glibc="$(ldd --version 2>&1 | head -n 1 || echo "unknown")"
+    req_glibc="$(echo "$out" | grep -oE "GLIBC_[0-9.]+" | head -n 1 || echo "newer GLIBC")"
+    echo "[WARN] $bin_path requires $req_glibc, which is not available on this host ($host_glibc)." >&2
+    echo "       Stage 4 will skip astap and use astrometry_local (solve-field), or you can run astap_cli in a container with newer glibc." >&2
+  fi
+}
+
 if [[ "$SKIP_ASTAP" -eq 0 ]]; then
   if command -v astap_cli >/dev/null 2>&1 || [[ -x "$LOCAL_BIN/astap_cli" ]] || command -v astap >/dev/null 2>&1 || [[ -x /opt/astap/astap ]]; then
     echo "[4/4] ASTAP already available; skipping astap_cli download."
@@ -214,6 +230,11 @@ if [[ "$SKIP_ASTAP" -eq 0 ]]; then
     else
       install_astap_cli
     fi
+  fi
+  if [[ -x "$LOCAL_BIN/astap_cli" ]]; then
+    probe_astap_glibc "$LOCAL_BIN/astap_cli"
+  elif command -v astap_cli >/dev/null 2>&1; then
+    probe_astap_glibc "$(command -v astap_cli)"
   fi
 else
   echo "[4/4] Skipping astap_cli (--skip-astap)."

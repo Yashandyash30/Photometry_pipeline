@@ -455,6 +455,67 @@ def resolve_data_dir(kind: str, cfg: Mapping[str, Any]) -> Path | None:
     raise ValueError(f"Unknown data dir kind: {kind}")
 
 
+def detect_host_glibc_version() -> str | None:
+    """Return host glibc version string (e.g. '2.31') from `ldd --version`, or None."""
+    import re
+    import subprocess
+
+    try:
+        proc = subprocess.run(["ldd", "--version"], capture_output=True, text=True, timeout=5)
+        first = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()[0]
+        m = re.search(r"(\d+\.\d+)", first)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def probe_astap_binary(bin_path: str | Path | None) -> dict[str, Any]:
+    """Smoke-probe `astap_cli` / `astap` for glibc/linker compatibility without solving."""
+    import re
+    import subprocess
+
+    if bin_path is None:
+        return {
+            "ok": False,
+            "glibc_incompatible": False,
+            "missing_glibc": None,
+            "host_glibc": None,
+            "detail": "not found",
+        }
+    env = os.environ.copy()
+    if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        proc = subprocess.run([str(bin_path), "-h"], capture_output=True, text=True, timeout=5, env=env)
+        combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        m = re.search(r"(GLIBC_\d+\.\d+)'?\s+not found", combined)
+        if m:
+            host_glibc = detect_host_glibc_version()
+            req_sym = m.group(1)
+            return {
+                "ok": False,
+                "glibc_incompatible": True,
+                "missing_glibc": req_sym,
+                "host_glibc": host_glibc,
+                "detail": f"incompatible with host glibc {host_glibc or 'unknown'} (missing {req_sym})",
+            }
+        return {
+            "ok": True,
+            "glibc_incompatible": False,
+            "missing_glibc": None,
+            "host_glibc": None,
+            "detail": "ok",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "glibc_incompatible": False,
+            "missing_glibc": None,
+            "host_glibc": None,
+            "detail": str(exc),
+        }
+
+
 def resolve_astap(cfg: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve ASTAP binary (preferring astap_cli) and star database directory."""
     astro = cfg.get("astrometry") or {}

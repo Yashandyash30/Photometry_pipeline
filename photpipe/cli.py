@@ -1259,14 +1259,26 @@ def doctor(
     )
 
     astap_info = resolve_astap(site_cfg)
-    astap_ok = astap_info["bin_path"] is not None and astap_info["db_count"] > 0
+    from photpipe.runtime import probe_astap_binary
+    astap_probe = probe_astap_binary(astap_info["bin_path"])
+    astap_ok = astap_info["bin_path"] is not None and astap_probe["ok"] and astap_info["db_count"] > 0
     tags_str = ",".join(astap_info["db_tags"]) if astap_info["db_tags"] else "none"
+    if astap_probe["glibc_incompatible"]:
+        astap_detail = (
+            f"bin={astap_info['bin_path']} | {astap_probe['detail']} "
+            f"(Stage 4 will skip astap and use astrometry_local/solve-field) | "
+            f"db={astap_info['db_dir'] or 'not found'} ({astap_info['db_count']} files: {tags_str})"
+        )
+        astap_fix = "Use solve-field (astrometry_local) on this host, or run astap_cli inside a container with newer glibc"
+    else:
+        astap_detail = f"bin={astap_info['bin_path'] or 'not found'} | db={astap_info['db_dir'] or 'not found'} ({astap_info['db_count']} files: {tags_str})"
+        astap_fix = "python scripts/download_catalogs.py --astap-db d80   # and install astap_cli into ~/.local/bin/"
     _add(
         "Required",
         "ASTAP + Star DB",
         "PASS" if astap_ok else "WARN",
-        f"bin={astap_info['bin_path'] or 'not found'} | db={astap_info['db_dir'] or 'not found'} ({astap_info['db_count']} files: {tags_str})",
-        fix="python scripts/download_catalogs.py --astap-db d80   # and install astap_cli into ~/.local/bin/",
+        astap_detail,
+        fix=astap_fix,
     )
 
     astro_cfg = site_cfg.get("astrometry") or {}

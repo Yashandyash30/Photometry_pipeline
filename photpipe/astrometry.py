@@ -302,6 +302,12 @@ def _solve_astap(
             solved_ok = True
             break
         detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        m_glibc = re.search(r"(GLIBC_\d+\.\d+)'?\s+not found", detail)
+        if m_glibc:
+            raise RuntimeError(
+                f"ASTAP skipped: binary incompatible with host glibc ({m_glibc.group(1)} not found); "
+                "falling back to next solver"
+            )
         last_err = f"ASTAP failed (rc={proc.returncode}, -z {z_val}): {detail}"
 
     if not solved_ok:
@@ -333,6 +339,8 @@ def build_solve_field_command(
     timeout_sec: int = 180,
     downsample: int | None = None,
     tweak_order: int | None = None,
+    max_objs: int | None = 200,
+    depth: str | None = "10,20,30,40,50",
 ) -> list[str]:
     """Build local Astrometry.net `solve-field` command list."""
     cmd = [
@@ -344,6 +352,10 @@ def build_solve_field_command(
         "--new-fits", str(out_fits),
         "--cpulimit", str(int(timeout_sec)),
     ]
+    if max_objs is not None and int(max_objs) > 0:
+        cmd += ["--objs", str(int(max_objs))]
+    if depth:
+        cmd += ["--depth", str(depth)]
     if downsample is not None and int(downsample) > 0:
         cmd += ["--downsample", str(int(downsample))]
     if tweak_order is not None and int(tweak_order) >= 1:
@@ -370,6 +382,8 @@ def _solve_astrometry_local(
     timeout_sec: int,
     downsample: int | None = None,
     tweak_order: int | None = None,
+    max_objs: int | None = 200,
+    depth: str | None = "10,20,30,40,50",
 ) -> Path:
     from photpipe.runtime import build_solve_field_env, resolve_binary, resolve_data_dir
 
@@ -409,12 +423,31 @@ def _solve_astrometry_local(
         timeout_sec=timeout_sec,
         downsample=downsample,
         tweak_order=tweak_order,
+        max_objs=max_objs,
+        depth=depth,
     )
     sf_env = build_solve_field_env(sf_bin)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 30, env=sf_env)
     if proc.returncode != 0 or not sf_out.is_file():
-        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
-        raise RuntimeError(f"solve-field failed (rc={proc.returncode}): {detail}")
+        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        detail = combined[-400:]
+        hints: list[str] = []
+        idx_count = len(list(Path(index_dir).glob("index-*.fits")))
+        if idx_count == 0:
+            hints.append(f"0 index-*.fits files in {index_dir}")
+        else:
+            hints.append(f"indices={idx_count}")
+        m_src = re.search(r"found\s+(\d+)\s+sources", combined)
+        if m_src:
+            hints.append(f"sources={m_src.group(1)}")
+        hints.append(f"radius={search_radius_deg:.2f}deg")
+        if scale_arcsec is not None and scale_arcsec > 0:
+            low = float(scale_arcsec) * (1.0 - float(scale_tolerance))
+            high = float(scale_arcsec) * (1.0 + float(scale_tolerance))
+            hints.append(f"scale={low:.3f}-{high:.3f}\"/px")
+        if "CPU time limit reached" in combined:
+            hints.append("hint: increase plate_solve.timeout_sec, lower plate_solve.max_objs, or verify RA/Dec seed & FOV index tiles")
+        raise RuntimeError(f"solve-field failed (rc={proc.returncode}; {', '.join(hints)}): {detail}")
 
     # Copy WCS cards back onto a pristine copy of input_fits to preserve all Stage 3 headers
     merged_out = tmp_dir / "sf_merged.fits"
@@ -506,10 +539,22 @@ def _solve_astrometry_online(
         kwargs["center_dec"] = float(dec_deg)
         kwargs["radius"] = float(search_radius_deg)
 
-    try:
-        wcs_hdr = ast.solve_from_image(str(input_fits), **kwargs)
-    except TimeoutError as exc:
-        raise TimeoutError(f"Astrometry.net online solve timed out after {int(timeout_sec)}s.") from exc
+    import time
+
+    wcs_hdr = None
+    for attempt_idx in range(2):
+        try:
+            wcs_hdr = ast.solve_from_image(str(input_fits), **kwargs)
+            break
+        except TimeoutError as exc:
+            raise TimeoutError(f"Astrometry.net online solve timed out after {int(timeout_sec)}s.") from exc
+        except Exception as exc:
+            is_transient = isinstance(exc, (ConnectionError, OSError)) or "RemoteDisconnected" in repr(exc)
+            if is_transient and attempt_idx == 0:
+                print("[Stage 4] INFO: Transient nova.astrometry.net connection reset; retrying once after 2s...")
+                time.sleep(2.0)
+                continue
+            raise
 
     if not isinstance(wcs_hdr, fits.Header) or len(wcs_hdr) == 0:
         raise RuntimeError("Astrometry.net online API returned no WCS solution.")
@@ -574,6 +619,8 @@ def plate_solve_image(
     timeout_sec = int(ps_cfg.get("timeout_sec", 180))
     downsample = ps_cfg.get("downsample")
     tweak_order = ps_cfg.get("tweak_order")
+    max_objs = ps_cfg.get("max_objs", 200)
+    depth = ps_cfg.get("depth", "10,20,30,40,50")
     ref_img = ps_cfg.get("astrometry_ref_image")
 
     attempts: list[dict[str, str]] = []
@@ -589,6 +636,8 @@ def plate_solve_image(
                     in_p, tmp_dir, site_cfg, scale_as, scale_tol, search_rad, ra_seed, dec_seed, timeout_sec,
                     downsample=int(downsample) if downsample is not None else None,
                     tweak_order=int(tweak_order) if tweak_order is not None else None,
+                    max_objs=int(max_objs) if max_objs is not None else None,
+                    depth=str(depth) if depth else None,
                 )
             elif solver_name == "ref_image":
                 cand_fits = _solve_ref_image(in_p, tmp_dir, ref_img)
