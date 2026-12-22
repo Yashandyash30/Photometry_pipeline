@@ -74,12 +74,18 @@ python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --dry-run
 
 # Download ASTAP D80 + Astrometry.net indices scoped to your telescope FOV
 python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10
+
+# Skip ASTAP (Astrometry.net only), or force re-download
+python scripts/download_catalogs.py --astap-db none --fov-arcmin 10
+python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --force
 ```
 
+All scripts resolve the repository root automatically, so you can also run them from any working directory using their full path (for example `python /path/to/Photometry_pipeline/scripts/download_catalogs.py ...`).
+
 Picking an ASTAP database:
-- `d80` (~1.0 GB): deep small-FOV imagers (for example 3.6m DOT 4K or ADFOSC, 6' to 15' FOV).
-- `d50` (~500 MB): medium-FOV telescopes (15' to 45' FOV).
-- `d20` (~250 MB): fast wide-FOV cameras (>45' FOV).
+- `d80` (~1.13 GiB): deep small-FOV imagers (for example 3.6m DOT 4K or ADFOSC, 6' to 15' FOV).
+- `d50` (~859 MiB): medium-FOV telescopes (15' to 45' FOV).
+- `d20` (~381 MiB): fast wide-FOV cameras (>45' FOV).
 
 ### Step 4: Activate the environment and run `photpipe doctor`
 
@@ -87,6 +93,8 @@ Picking an ASTAP database:
 conda activate astro_photometry   # or: micromamba activate astro_photometry
 photpipe doctor
 ```
+
+If `conda activate` fails in a fresh Bash, Zsh, or Fish shell, initialize your shell once (`conda init bash`, `conda init zsh`, or `conda init fish`, or `mamba shell init --shell <shell>`) and open a new terminal. You can also run commands without changing your shell using `mamba run -n astro_photometry photpipe doctor` (or `conda run` / `micromamba run`).
 
 A healthy standard installation shows `PASS` for `Config` and all `Required` rows (`Core Python Env`, `tkinter (GUI)`, `ASTAP + Star DB`, `solve-field + indices`). Any optional engine you did not install (`AutoPhOT`, `Env: pyraf`, `DAOPHOT / ALLSTAR`) appears as `OPTIONAL` or `INFO`, which is normal and does not block running the installed stages.
 

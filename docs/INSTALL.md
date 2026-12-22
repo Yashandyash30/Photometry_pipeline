@@ -138,12 +138,18 @@ python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10
 
 # Medium/wide-FOV telescopes (~30' to 60' FOV)
 python scripts/download_catalogs.py --astap-db d50 --fov-arcmin 40
+
+# Skip ASTAP (Astrometry.net indices only), or force re-download of existing catalogs
+python scripts/download_catalogs.py --astap-db none --fov-arcmin 10
+python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10 --force
 ```
 
+Both `scripts/install.sh` and `scripts/download_catalogs.py` work from any current working directory when invoked by path. Existing files are skipped automatically unless `--force` is passed.
+
 ASTAP database guide:
-- `d80` (~1.0 GB): deep catalog (80M stars), recommended for small fields (<15').
-- `d50` (~500 MB): balanced catalog (50M stars) for medium fields (15' to 45').
-- `d20` (~250 MB): fast catalog (20M stars) for wide fields (>45').
+- `d80` (~1.13 GiB): deep catalog (80M stars), recommended for small fields (<15').
+- `d50` (~859 MiB): balanced catalog (50M stars) for medium fields (15' to 45').
+- `d20` (~381 MiB): fast catalog (20M stars) for wide fields (>45').
 
 Using `--fov-arcmin` downloads only the 4200-series Astrometry.net quad scales relevant to your camera instead of the entire ~30 GB sky archive. Use `--data-dir <path>` if you want to store catalogs on a shared scratch volume.
 
@@ -157,6 +163,19 @@ Activate the core environment (no manual symlinks required):
 conda activate astro_photometry   # or: micromamba activate astro_photometry
 which photpipe
 photpipe doctor
+```
+
+If `conda activate` reports that your shell is not initialized (common in Fish, Zsh, or freshly installed Bash), run the shell init once and open a new terminal:
+
+```bash
+conda init bash        # or: conda init zsh / conda init fish
+# (For Micromamba/Mamba: micromamba shell init --shell fish)
+```
+
+Or run any command without modifying your shell config:
+
+```bash
+mamba run -n astro_photometry photpipe doctor   # or: conda run / micromamba run
 ```
 
 `photpipe doctor` groups checks into five sections:

@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
 Usage: bash scripts/install.sh [--with-autophot] [--skip-astap] [--dry-run]
 
 Options:
-  --with-autophot   Also create the isolated `autophot` (Stage 5b) environment.
+  --with-autophot   Also create/update the isolated `autophot` (Stage 5b) environment.
   --skip-astap      Skip downloading astap_cli into ~/.local/bin/astap_cli.
   --dry-run         Print planned commands without modifying environments or files.
 EOF
@@ -43,9 +43,11 @@ run_cmd() {
 
 # 1. Locate micromamba / mamba / conda
 CONDA_BIN=""
+CONDA_NAME=""
 for cand in micromamba mamba conda; do
   if command -v "$cand" >/dev/null 2>&1; then
     CONDA_BIN="$(command -v "$cand")"
+    CONDA_NAME="$cand"
     break
   fi
 done
@@ -59,10 +61,15 @@ if [[ -z "$CONDA_BIN" ]]; then
 fi
 echo "[1/4] Using environment manager: $CONDA_BIN"
 
-# 2. Create or update core astro_photometry environment
+env_exists() {
+  local name="$1"
+  "$CONDA_BIN" env list 2>/dev/null | grep -qE "(^|[[:space:]])${name}([[:space:]]|$)"
+}
+
+# 2. Create or update core astro_photometry environment (idempotent, preserves extra user packages)
 CORE_ENV_YML="$REPO_ROOT/envs/environment.yml"
 echo "[2/4] Setting up core environment (astro_photometry) from $CORE_ENV_YML"
-if "$CONDA_BIN" env list 2>/dev/null | grep -qE '(^|[[:space:]])astro_photometry([[:space:]]|$)'; then
+if env_exists "astro_photometry"; then
   run_cmd "$CONDA_BIN" env update -n astro_photometry -f "$CORE_ENV_YML"
 else
   run_cmd "$CONDA_BIN" env create -f "$CORE_ENV_YML"
@@ -74,7 +81,7 @@ run_cmd "$CONDA_BIN" run -n astro_photometry python -m pip install --no-deps -e 
 if [[ "$WITH_AUTOPHOT" -eq 1 ]]; then
   AP_ENV_YML="$REPO_ROOT/envs/environment-autophot.yml"
   echo "[3/4] Setting up optional AutoPhOT environment (autophot) from $AP_ENV_YML"
-  if "$CONDA_BIN" env list 2>/dev/null | grep -qE '(^|[[:space:]])autophot([[:space:]]|$)'; then
+  if env_exists "autophot"; then
     run_cmd "$CONDA_BIN" env update -n autophot -f "$AP_ENV_YML"
   else
     run_cmd "$CONDA_BIN" env create -f "$AP_ENV_YML"
@@ -84,26 +91,59 @@ else
 fi
 
 # 4. Optional rootless astap_cli install into ~/.local/bin (x86_64 Linux only)
+install_astap_cli() {
+  local url="https://sourceforge.net/projects/astap-program/files/linux_installer/astap_command-line_version_Linux_amd64.zip/download"
+  echo "[4/4] Installing headless astap_cli into $LOCAL_BIN/astap_cli"
+  run_cmd mkdir -p "$LOCAL_BIN"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] curl -fsSL -A 'curl/8.0' --retry 3 --retry-delay 2 '$url' -o <tmp.zip> && extract astap_cli -> '$LOCAL_BIN/astap_cli'"
+    return 0
+  fi
+
+  local tmp_dir tmp_pkg extracted_bin
+  tmp_dir="$(mktemp -d /tmp/photpipe_astap_XXXXXX)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  tmp_pkg="$tmp_dir/astap_cli_download.zip"
+
+  curl -fsSL -A "curl/8.0" --retry 3 --retry-delay 2 "$url" -o "$tmp_pkg"
+
+  # Reject HTML error/CAPTCHA pages masquerading as an archive
+  if head -c 256 "$tmp_pkg" | grep -qiE '<!doctype html|<html'; then
+    echo "[WARN] Downloaded astap_cli payload appears to be HTML rather than an archive; skipping astap_cli install." >&2
+    return 0
+  fi
+
+  local magic_hex
+  magic_hex="$(od -An -tx1 -N4 "$tmp_pkg" | tr -d ' \n')"
+  if [[ "$magic_hex" == "504b0304" ]]; then
+    unzip -qo "$tmp_pkg" -d "$tmp_dir/unpacked"
+    extracted_bin="$(find "$tmp_dir/unpacked" -type f -name "astap_cli" | head -n 1 || true)"
+  elif [[ "$magic_hex" == "7f454c46" ]]; then
+    extracted_bin="$tmp_pkg"
+  else
+    mkdir -p "$tmp_dir/unpacked"
+    tar -xf "$tmp_pkg" -C "$tmp_dir/unpacked" 2>/dev/null || true
+    extracted_bin="$(find "$tmp_dir/unpacked" -type f -name "astap_cli" | head -n 1 || true)"
+  fi
+
+  if [[ -n "$extracted_bin" && -f "$extracted_bin" ]]; then
+    cp -f "$extracted_bin" "$LOCAL_BIN/astap_cli"
+    chmod +x "$LOCAL_BIN/astap_cli"
+    echo "      Installed $LOCAL_BIN/astap_cli"
+  else
+    echo "[WARN] Could not locate astap_cli inside downloaded archive; install manually or rely on solve-field." >&2
+  fi
+}
+
 if [[ "$SKIP_ASTAP" -eq 0 ]]; then
-  if command -v astap_cli >/dev/null 2>&1 || command -v astap >/dev/null 2>&1 || [[ -x /opt/astap/astap ]]; then
+  if command -v astap_cli >/dev/null 2>&1 || [[ -x "$LOCAL_BIN/astap_cli" ]] || command -v astap >/dev/null 2>&1 || [[ -x /opt/astap/astap ]]; then
     echo "[4/4] ASTAP already available; skipping astap_cli download."
   else
     ARCH="$(uname -m)"
     if [[ "$ARCH" != "x86_64" ]]; then
-      echo "[WARN] astap_cli prebuilt tarball is x86_64 only (detected arch=$ARCH). Skipping ASTAP download; use solve-field or install ASTAP manually."
+      echo "[WARN] astap_cli prebuilt archive is x86_64 only (detected arch=$ARCH). Skipping ASTAP download; use solve-field or install ASTAP manually."
     else
-      echo "[4/4] Installing headless astap_cli into $LOCAL_BIN/astap_cli"
-      ASTAP_URL="https://sourceforge.net/projects/astap-program/files/linux_installer/astap_command-line_version_Linux_amd64.zip/download"
-      run_cmd mkdir -p "$LOCAL_BIN"
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] curl -fsSL '$ASTAP_URL' -o /tmp/astap_cli.zip && unzip -o /tmp/astap_cli.zip -d '$LOCAL_BIN' && chmod +x '$LOCAL_BIN/astap_cli'"
-      else
-        TMP_ZIP="$(mktemp /tmp/astap_cli_XXXXXX.zip)"
-        curl -fsSL "$ASTAP_URL" -o "$TMP_ZIP"
-        unzip -o "$TMP_ZIP" -d "$LOCAL_BIN" >/dev/null
-        chmod +x "$LOCAL_BIN/astap_cli" 2>/dev/null || true
-        rm -f "$TMP_ZIP"
-      fi
+      install_astap_cli
     fi
   fi
 else
@@ -117,7 +157,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 else
   mkdir -p "$(dirname "$MACHINE_CFG")"
   "$CONDA_BIN" run -n astro_photometry python - "$MACHINE_CFG" "$CONDA_BIN" "$XDG_DATA" <<'PYEOF'
-import os, shutil, sys
+import shutil, sys
 from pathlib import Path
 import yaml
 
@@ -166,8 +206,28 @@ print(f"Wrote {cfg_path}")
 PYEOF
 fi
 
-echo "Done! Next steps:"
-echo "  1. Activate the environment:  conda activate astro_photometry   # (or: micromamba activate astro_photometry)"
-echo "  2. Download star catalogs:    python scripts/download_catalogs.py --astap-db d80 --fov-arcmin 10"
+USER_SHELL="$(basename "${SHELL:-bash}")"
+case "$USER_SHELL" in
+  fish|zsh|bash) ;;
+  *) USER_SHELL="bash" ;;
+esac
+
+if [[ "$CONDA_NAME" == "micromamba" ]]; then
+  INIT_CMD="micromamba shell init --shell $USER_SHELL"
+  ACTIVATE_CMD="micromamba activate astro_photometry"
+elif [[ "$CONDA_NAME" == "mamba" ]]; then
+  INIT_CMD="mamba shell init --shell $USER_SHELL   # (or: conda init $USER_SHELL)"
+  ACTIVATE_CMD="mamba activate astro_photometry"
+else
+  INIT_CMD="conda init $USER_SHELL"
+  ACTIVATE_CMD="conda activate astro_photometry"
+fi
+
+echo ""
+echo "Done! Next steps (detected shell: $USER_SHELL):"
+echo "  1. Activate the environment:  $ACTIVATE_CMD"
+echo "     (If activation fails in $USER_SHELL, initialize once: $INIT_CMD, then open a new terminal)"
+echo "     (Zero-shell-change alternative: $CONDA_NAME run -n astro_photometry photpipe doctor)"
+echo "  2. Download star catalogs:    $CONDA_NAME run -n astro_photometry python \"$REPO_ROOT/scripts/download_catalogs.py\" --astap-db d80 --fov-arcmin 10"
 echo "  3. Verify setup:              photpipe doctor"
 echo "  4. Launch interactive menu:   photpipe"
