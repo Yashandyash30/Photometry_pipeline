@@ -971,7 +971,7 @@ _PREPHOT_TABS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Stage 1 & 2 (Bias/Flat)",
         (
             "preproc.backend", "preproc.enable_trim", "preproc.trim_mode", "preproc.trim",
-            "preproc.apply_illum_flatten",
+            "preproc.trim_max_px", "preproc.apply_illum_flatten",
             "preproc.illum_box_size", "preproc.auto_detect_donuts", "preproc.donut_sigma_thresh",
             "preproc.enable_donut_mask", "preproc.interactive_donuts", "preproc.donut_mask_circles",
             "preproc.enable_superflat", "preproc.use_superflat_for_science",

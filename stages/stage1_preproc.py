@@ -103,6 +103,7 @@ GAIN               = 5.0           # e⁻/ADU — detector gain
 
 ENABLE_TRIM               = True   # Cell 3  : permanent edge/overscan trimming
 TRIM_MODE                 = 'auto' # 'auto' | 'header' | 'manual'
+TRIM_MAX_PX               = 220    # worst-case max px per edge for auto-trim (reject-to-0)
 APPLY_ILLUM_FLATTEN       = True   # Cell 10 : 2D sky-gradient & vignetting flattening
 ENABLE_DONUT_MASK         = False  # Cell 9  : mask manual DONUT_MASK_CIRCLES in BPM
 INTERACTIVE_DONUTS        = False  # Cell 9  : interactive Matplotlib donut picker (semi-auto)
@@ -198,6 +199,7 @@ if _CTX is not None:
 
     ENABLE_TRIM               = bool(_pcfg.get('enable_trim', ENABLE_TRIM))
     TRIM_MODE                 = str(_pcfg.get('trim_mode', TRIM_MODE) or 'auto').strip().lower()
+    TRIM_MAX_PX               = int(_pcfg.get('trim_max_px', TRIM_MAX_PX) or 220)
     _trim_cfg                 = _pcfg.get('trim') or (_icfg.get('mode_config') or {}).get('trim') or {}
     TRIM_BOTTOM               = int(_trim_cfg.get('bottom', TRIM_BOTTOM) or 0)
     TRIM_LEFT                 = int(_trim_cfg.get('left', TRIM_LEFT) or 0)
@@ -480,6 +482,7 @@ def _resolve_and_apply_trim(bias_list, flat_list, sci_2d_list):
         trim_mode=TRIM_MODE,
         manual_trim=_MANUAL_TRIM_DICT,
         enable_trim=ENABLE_TRIM,
+        max_trim_px=TRIM_MAX_PX,
     )
     TRIM_BOTTOM = int(res['bottom'])
     TRIM_LEFT = int(res['left'])
@@ -488,11 +491,11 @@ def _resolve_and_apply_trim(bias_list, flat_list, sci_2d_list):
     _TRIM_SOURCE = str(res.get('source', 'none'))
     _TRIM_RESOLVED = True
 
-    if res.get('safety_aborted'):
-        print("⚠️  Auto-trim safety cap triggered (<70% frame remaining); falling back to (T=0, R=0, B=0, L=0).")
+    for _tw in (res.get('warnings') or []):
+        print(f"[WARN] {_tw}")
     print(
         f"[Trim] Resolved margins: top={TRIM_TOP}, right={TRIM_RIGHT}, bottom={TRIM_BOTTOM}, left={TRIM_LEFT} "
-        f"(mode={TRIM_MODE}, source={_TRIM_SOURCE})"
+        f"(mode={TRIM_MODE}, max_px={TRIM_MAX_PX}, source={_TRIM_SOURCE})"
     )
     if TRIM_BOTTOM == 0 and TRIM_LEFT == 0 and TRIM_TOP == 0 and TRIM_RIGHT == 0:
         print("ℹ️  Resolved trim margins are all 0 — skipping redundant trim writes.")

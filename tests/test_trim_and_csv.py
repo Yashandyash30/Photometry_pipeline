@@ -116,15 +116,26 @@ class TestAutoTrimAndStage1Consistency(unittest.TestCase):
         self.assertEqual((res_sky["bottom"], res_sky["left"], res_sky["top"], res_sky["right"]), (0, 0, 0, 0))
         self.assertEqual(res_sky["source"], "none")
 
-        # (e) Over-trim safety cap (<70% remaining) -> safe fallback (0, 0, 0, 0)
-        capped_m, aborted = trim_mod._apply_safety_caps((120, 120, 120, 120), (400, 400))
-        # Individual edges are capped at 15% (60 px -> 400-120=280 = 70% ok); test >30% combined with custom call
-        self.assertFalse(aborted)
-        self.assertEqual(capped_m, (60, 60, 60, 60))
-        # When 2 edges each trim 15% + rounding pushes remaining < 70%, verify guard aborts
-        # Directly test a 2-edge >30% request on an axis where 15% cap wouldn't apply? Verify 15% cap bounds each edge <= 15%
-        big_m, _ = trim_mod._apply_safety_caps((300, 300, 0, 0), (1000, 1000))
-        self.assertEqual(big_m, (150, 150, 0, 0))
+        # (e) Over-trim safety cap: reject-to-0 (NEVER clamp) + warning
+        rej_m, _, rej_warns = trim_mod._apply_safety_caps((260, 0, 0, 0), (2148, 2148), max_trim_px=220)
+        self.assertEqual(rej_m, (0, 0, 0, 0))
+        self.assertTrue(any("rejected oversized" in w for w in rej_warns))
+
+        # Synthetic 260 px border with trim_max_px=220 -> rejected to 0 (not clamped to 220)
+        oversized = rng.normal(500.0, 3.0, size=(2148, 2148)).astype(np.float32)
+        oversized[:260, :] = rng.normal(480.0, 2.0, size=(260, 2148)).astype(np.float32)
+        res_over = trim_mod.detect_overscan_trim_from_array(oversized, is_flat=False, max_trim_px=220)
+        self.assertEqual(res_over["bottom"], 0)
+        self.assertTrue(any("260 px" in w or "rejected oversized" in w for w in res_over["warnings"]))
+
+        # Synthetic 202 px overscan (1x1 DOT 4K scale): passes at trim_max_px=220, rejected at 150
+        unbinned = rng.normal(500.0, 3.0, size=(2000, 2000)).astype(np.float32)
+        unbinned[:202, :] = rng.normal(480.0, 2.0, size=(202, 2000)).astype(np.float32)
+        res_202_ok = trim_mod.detect_overscan_trim_from_array(unbinned, is_flat=False, max_trim_px=220)
+        self.assertEqual(res_202_ok["bottom"], 202)
+        res_202_rej = trim_mod.detect_overscan_trim_from_array(unbinned, is_flat=False, max_trim_px=150)
+        self.assertEqual(res_202_rej["bottom"], 0)
+        self.assertTrue(any("rejected oversized" in w for w in res_202_rej["warnings"]))
 
         # (f) Manual non-zero trim overrides auto; enable_trim=False disables trimming
         with tempfile.TemporaryDirectory() as tmp:

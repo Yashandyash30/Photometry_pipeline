@@ -17,6 +17,7 @@ from astropy.io import fits
 
 _SECTION_RE = re.compile(r"^\s*\[\s*(\d+)\s*:\s*(\d+)\s*,\s*(\d+)\s*:\s*(\d+)\s*\]\s*$")
 VALID_TRIM_MODES = ("auto", "header", "manual")
+DEFAULT_TRIM_MAX_PX = 220
 
 
 def normalize_trim_dict(trim_cfg: Mapping[str, Any] | None) -> dict[str, int]:
@@ -66,74 +67,108 @@ def parse_fits_section(
 def _apply_safety_caps(
     margins: tuple[int, int, int, int],
     shape: tuple[int, int],
-) -> tuple[tuple[int, int, int, int], bool]:
-    """Cap each edge at `min(256, 15% of axis)` and abort to zeros if <70% remains."""
+    max_trim_px: int = DEFAULT_TRIM_MAX_PX,
+) -> tuple[tuple[int, int, int, int], bool, list[str]]:
+    """Reject any edge exceeding `min(max_trim_px, 15% of axis)` to `0` (never clamp),
+    and abort all margins to zeros if remaining width or height is `< 70%`.
+    """
     ny, nx = int(shape[0]), int(shape[1])
-    max_y = min(256, int(0.15 * ny))
-    max_x = min(256, int(0.15 * nx))
-    b = min(max(0, int(margins[0])), max_y)
-    l = min(max(0, int(margins[1])), max_x)
-    t = min(max(0, int(margins[2])), max_y)
-    r = min(max(0, int(margins[3])), max_x)
+    cap_px = max(1, int(max_trim_px))
+    max_y = min(cap_px, int(0.15 * ny))
+    max_x = min(cap_px, int(0.15 * nx))
+    warns: list[str] = []
+
+    raw = [max(0, int(margins[0])), max(0, int(margins[1])), max(0, int(margins[2])), max(0, int(margins[3]))]
+    limits = [max_y, max_x, max_y, max_x]
+    names = ("bottom", "left", "top", "right")
+    out = list(raw)
+    for idx in range(4):
+        if raw[idx] > limits[idx]:
+            warns.append(
+                f"Auto-trim rejected oversized {names[idx]} edge ({raw[idx]} px > max {limits[idx]} px; "
+                f"trim_max_px={cap_px}) -> 0 px"
+            )
+            out[idx] = 0
+
+    b, l, t, r = out
     rem_y = ny - b - t
     rem_x = nx - l - r
     if rem_y < 0.70 * ny or rem_x < 0.70 * nx:
-        return (0, 0, 0, 0), True
-    return (b, l, t, r), False
+        warns.append(
+            f"Auto-trim rejected: remaining frame ({rem_x}x{rem_y}) < 70% of original ({nx}x{ny}) -> (0, 0, 0, 0)"
+        )
+        return (0, 0, 0, 0), True, warns
+    return (b, l, t, r), False, warns
 
 
 def detect_edge_margin_1d(
     prof: np.ndarray,
     is_flat: bool = False,
-) -> tuple[int, str]:
+    max_trim_px: int = DEFAULT_TRIM_MAX_PX,
+) -> tuple[int, str, str | None]:
     """Detect overscan or black-border trim width from a 1-D profile oriented inward from edge 0.
 
-    Returns `(margin_px, kind)` where `kind` is `'black_border'`, `'overscan'`, or `'none'`.
+    Scans up to `min(axis_len // 2 - 4, effective_max + 64)` so oversized borders/clouds
+    exceeding `effective_max = min(max_trim_px, int(0.15 * axis_len))` are rejected to `0`
+    rather than clamped.
+
+    Returns `(margin_px, kind, warning_msg)`.
     """
     arr = np.asarray(prof, dtype=np.float64)
     axis_len = int(arr.size)
     if axis_len < 64:
-        return 0, "none"
+        return 0, "none", None
 
-    max_trim = min(256, int(0.15 * axis_len))
-    if max_trim < 4:
-        return 0, "none"
+    cap_px = max(1, int(max_trim_px))
+    effective_max = min(cap_px, int(0.15 * axis_len))
+    if effective_max < 4:
+        return 0, "none", None
+    scan_limit = min(max(effective_max + 64, effective_max + 1), axis_len // 2 - 4)
 
     mid = arr[axis_len // 4 : (3 * axis_len) // 4]
     mid_fin = mid[np.isfinite(mid)]
     if mid_fin.size < 16:
-        return 0, "none"
+        return 0, "none", None
 
     p_int = float(np.median(mid_fin))
     mad_1d = float(np.median(np.abs(mid_fin - p_int)))
     sigma_1d = max(1.4826 * mad_1d, 0.5)
 
+    def _finalize(raw_k: int, kind: str) -> tuple[int, str, str | None]:
+        if raw_k > effective_max:
+            w = (
+                f"Auto-trim rejected oversized {kind} edge ({raw_k} px > max {effective_max} px; "
+                f"trim_max_px={cap_px}) -> 0 px"
+            )
+            return 0, "rejected", w
+        return raw_k, kind, None
+
     # (a) Contiguous black / zero / NaN / constant dead border from outermost pixel
     k_dead = 0
     if p_int > max(5.0 * sigma_1d, 5.0):
-        while k_dead < max_trim and ((not np.isfinite(arr[k_dead])) or arr[k_dead] <= 0.0):
+        while k_dead < scan_limit and ((not np.isfinite(arr[k_dead])) or arr[k_dead] <= 0.0):
             k_dead += 1
     if k_dead == 0 and np.isfinite(arr[0]) and (arr[0] - p_int) > max(6.0 * sigma_1d, 4.0):
         # Check for high/saturated constant dead strip (MAD <= 1e-6) of width >= 4;
         # depressed positive plateaus (0 < val < p_int) are handled by (b) so 1-ADU
         # quantization jitter inside an overscan strip never truncates the plateau early.
         k_const = 1
-        while k_const < max_trim and np.isfinite(arr[k_const]) and abs(arr[k_const] - arr[0]) <= 1e-6:
+        while k_const < scan_limit and np.isfinite(arr[k_const]) and abs(arr[k_const] - arr[0]) <= 1e-6:
             k_const += 1
         if k_const >= 4:
             k_dead = k_const
 
     if k_dead > 0:
-        act_sl = arr[k_dead + 3 : min(axis_len // 2, k_dead + 35)]
+        act_sl = arr[k_dead + 3 : min(axis_len - 1, k_dead + 35)]
         act_fin = act_sl[np.isfinite(act_sl)]
         act_med = float(np.median(act_fin)) if act_fin.size >= 4 else p_int
         k_out = k_dead
         for _ in range(2):
-            if k_out < max_trim and ((not np.isfinite(arr[k_out])) or abs(arr[k_out] - act_med) > max(5.0 * sigma_1d, 3.0)):
+            if k_out < scan_limit and ((not np.isfinite(arr[k_out])) or abs(arr[k_out] - act_med) > max(5.0 * sigma_1d, 3.0)):
                 k_out += 1
             else:
                 break
-        return k_out, "black_border"
+        return _finalize(k_out, "black_border")
 
     # (b) Depressed CCD overscan pedestal + sharp upward step transition
     # Tolerate up to 3 hot/outlier rim pixels at the extreme outer edge (0..2).
@@ -142,7 +177,6 @@ def detect_edge_margin_1d(
 
     for skip in (0, 1, 2, 3):
         if skip > 0:
-            # Only skip outer pixels that are clearly outliers relative to pixels immediately inside them
             inner_ref = arr[skip : skip + 8]
             inner_fin = inner_ref[np.isfinite(inner_ref)]
             if inner_fin.size < 4:
@@ -151,14 +185,14 @@ def detect_edge_margin_1d(
             if not any((not np.isfinite(arr[j])) or abs(arr[j] - inner_med) > max(5.0 * sigma_1d, 3.0) for j in range(skip)):
                 continue
 
-        # Scan candidate plateau end k from max_trim down to skip + 4 so we find the full plateau
-        for k in range(max_trim, skip + 3, -1):
+        # Scan candidate plateau end k from scan_limit down to skip + 4 so oversized plateaus are caught
+        for k in range(scan_limit, skip + 3, -1):
             plat = arr[skip:k]
             plat_fin = plat[np.isfinite(plat)]
             if plat_fin.size < max(4, int(0.85 * plat.size)):
                 continue
 
-            act_sl = arr[k + 3 : min(axis_len // 2, k + 35)]
+            act_sl = arr[k + 3 : min(axis_len - 1, k + 35)]
             act_fin = act_sl[np.isfinite(act_sl)]
             if act_fin.size < 8:
                 continue
@@ -210,21 +244,22 @@ def detect_edge_margin_1d(
         # (c) Seam-pixel cleanup: advance up to 2 px across transition / hot readout-seam pixels
         k_out = best_k
         for _ in range(2):
-            if k_out < max_trim and (
+            if k_out < scan_limit and (
                 (not np.isfinite(arr[k_out]))
                 or abs(arr[k_out] - best_act_med) > max(5.0 * sigma_1d, 3.0)
             ):
                 k_out += 1
             else:
                 break
-        return k_out, "overscan"
+        return _finalize(k_out, "overscan")
 
-    return 0, "none"
+    return 0, "none", None
 
 
 def detect_overscan_trim_from_array(
     data: np.ndarray,
     is_flat: bool = False,
+    max_trim_px: int = DEFAULT_TRIM_MAX_PX,
 ) -> dict[str, Any]:
     """Detect `(bottom, left, top, right)` margins on a single 2-D image array."""
     arr = np.squeeze(np.asarray(data, dtype=np.float64))
@@ -239,13 +274,20 @@ def detect_overscan_trim_from_array(
         row_prof = np.nanmedian(arr[:, x_lo:x_hi], axis=1)
         col_prof = np.nanmedian(arr[y_lo:y_hi, :], axis=0)
 
-    b, b_kind = detect_edge_margin_1d(row_prof, is_flat=is_flat)
-    t, t_kind = detect_edge_margin_1d(row_prof[::-1], is_flat=is_flat)
-    l, l_kind = detect_edge_margin_1d(col_prof, is_flat=is_flat)
-    r, r_kind = detect_edge_margin_1d(col_prof[::-1], is_flat=is_flat)
+    b, b_kind, b_warn = detect_edge_margin_1d(row_prof, is_flat=is_flat, max_trim_px=max_trim_px)
+    t, t_kind, t_warn = detect_edge_margin_1d(row_prof[::-1], is_flat=is_flat, max_trim_px=max_trim_px)
+    l, l_kind, l_warn = detect_edge_margin_1d(col_prof, is_flat=is_flat, max_trim_px=max_trim_px)
+    r, r_kind, r_warn = detect_edge_margin_1d(col_prof[::-1], is_flat=is_flat, max_trim_px=max_trim_px)
 
-    (b, l, t, r), capped = _apply_safety_caps((b, l, t, r), (ny, nx))
-    kinds = {k for k in (b_kind, l_kind, t_kind, r_kind) if k != "none"}
+    edge_warns = [
+        f"{side}: {w}"
+        for side, w in (("bottom", b_warn), ("top", t_warn), ("left", l_warn), ("right", r_warn))
+        if w
+    ]
+
+    (b, l, t, r), capped, cap_warns = _apply_safety_caps((b, l, t, r), (ny, nx), max_trim_px=max_trim_px)
+    all_warns = edge_warns + cap_warns
+    kinds = {k for k in (b_kind, l_kind, t_kind, r_kind) if k not in ("none", "rejected")}
     if capped or (b == l == t == r == 0):
         src = "none"
     elif "overscan" in kinds:
@@ -259,7 +301,8 @@ def detect_overscan_trim_from_array(
         "top": int(t),
         "right": int(r),
         "source": src,
-        "safety_aborted": bool(capped),
+        "safety_aborted": bool(capped or bool(edge_warns)),
+        "warnings": all_warns,
         "shape": (int(ny), int(nx)),
     }
 
@@ -275,7 +318,13 @@ def _open_fits_2d(path: str | Path) -> tuple[np.ndarray, fits.Header] | None:
                 arr = np.squeeze(hdul[0].data)
                 if arr.ndim != 2:
                     return None
-                return np.asarray(arr, dtype=np.float64), hdul[0].header.copy()
+                hdr = hdul[0].header.copy()
+                for card in hdr.cards:
+                    try:
+                        card.verify("silentfix")
+                    except Exception:
+                        pass
+                return np.asarray(arr, dtype=np.float64), hdr
     except Exception:
         return None
 
@@ -287,18 +336,20 @@ def detect_overscan_trim(
     manual_trim: Mapping[str, Any] | None = None,
     enable_trim: bool = True,
     max_samples: int = 5,
+    max_trim_px: int = DEFAULT_TRIM_MAX_PX,
 ) -> dict[str, Any]:
     """Resolve Stage 1 trim margins `(bottom, left, top, right)` and detection source.
 
     Precedence:
       1. `enable_trim=False` -> zeros (`source='disabled'`).
-      2. Non-zero `manual_trim` OR `trim_mode='manual'` -> `manual_trim` (`source='manual'`).
+      2. Non-zero `manual_trim` OR `trim_mode='manual'` -> `manual_trim` (`source='manual'`,
+         unaffected by `max_trim_px`).
       3. `trim_mode='header'` -> FITS `TRIMSEC`/`DATASEC` only (`source='header'` or `'none'`).
       4. `trim_mode='auto'` -> Tier 1 `TRIMSEC`/`DATASEC`, then Tier 2 1-D profile detector
          (illuminated raw flats preferred; else raw science; NEVER bias frames).
     """
     if not enable_trim:
-        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "disabled", "shape": None}
+        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "disabled", "warnings": [], "shape": None}
 
     mode = str(trim_mode or "auto").strip().lower()
     if mode not in VALID_TRIM_MODES:
@@ -306,7 +357,7 @@ def detect_overscan_trim(
 
     m_norm = normalize_trim_dict(manual_trim)
     if mode == "manual" or has_nonzero_trim(m_norm):
-        return {**m_norm, "source": "manual" if has_nonzero_trim(m_norm) else "none", "shape": None}
+        return {**m_norm, "source": "manual" if has_nonzero_trim(m_norm) else "none", "warnings": [], "shape": None}
 
     flats = [Path(p) for p in (flat_files or []) if Path(p).is_file()]
     scis = [Path(p) for p in (science_files or []) if Path(p).is_file()]
@@ -321,23 +372,23 @@ def detect_overscan_trim(
             sec = hdr.get(key)
             parsed = parse_fits_section(str(sec) if sec is not None else None, arr.shape)
             if parsed is not None:
-                (b, l, t, r), capped = _apply_safety_caps(parsed, arr.shape)
+                (b, l, t, r), capped, warns = _apply_safety_caps(parsed, arr.shape, max_trim_px=max_trim_px)
                 if not capped and (b or l or t or r):
                     return {
                         "bottom": b, "left": l, "top": t, "right": r,
                         "source": "header",
                         "header_key": key,
+                        "warnings": warns,
                         "shape": arr.shape,
                     }
 
     if mode == "header":
-        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "none", "shape": None}
+        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "none", "warnings": [], "shape": None}
 
     # Tier 2: 1-D profile step-edge & black-border detector (prefer illuminated flats, else science)
     chosen_files: list[tuple[np.ndarray, bool]] = []
     target_shape: tuple[int, int] | None = None
 
-    # Check flats first; use them if illuminated above zero
     flat_loaded: list[np.ndarray] = []
     for fp in flats[:max_samples]:
         res = _open_fits_2d(fp)
@@ -366,16 +417,17 @@ def detect_overscan_trim(
                 chosen_files.append((arr, False))
 
     if not chosen_files:
-        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "none", "shape": None}
+        return {"bottom": 0, "left": 0, "top": 0, "right": 0, "source": "none", "warnings": [], "shape": None}
 
-    per_frame = [detect_overscan_trim_from_array(a, is_flat=isf) for a, isf in chosen_files]
+    per_frame = [detect_overscan_trim_from_array(a, is_flat=isf, max_trim_px=max_trim_px) for a, isf in chosen_files]
     b = min(r["bottom"] for r in per_frame)
     l = min(r["left"] for r in per_frame)
     t = min(r["top"] for r in per_frame)
     r_val = min(r["right"] for r in per_frame)
     assert target_shape is not None
-    (b, l, t, r_val), capped = _apply_safety_caps((b, l, t, r_val), target_shape)
+    (b, l, t, r_val), capped, cap_warns = _apply_safety_caps((b, l, t, r_val), target_shape, max_trim_px=max_trim_px)
 
+    warns = list(dict.fromkeys([w for pf in per_frame for w in pf.get("warnings", [])] + cap_warns))
     if capped or (b == l == t == r_val == 0):
         src = "none"
     else:
@@ -388,7 +440,8 @@ def detect_overscan_trim(
         "top": int(t),
         "right": int(r_val),
         "source": src,
-        "safety_aborted": bool(capped),
+        "safety_aborted": bool(capped or bool(warns)),
+        "warnings": warns,
         "n_frames_sampled": len(per_frame),
         "shape": target_shape,
     }
