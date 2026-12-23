@@ -5,12 +5,15 @@ Free of CLI-only dependencies (typer/rich/questionary).
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -529,6 +532,153 @@ def _solve_ref_image(
     return out_p
 
 
+def _redact_secret(text: str, secret: str | None) -> str:
+    if not secret:
+        return text
+    return str(text).replace(str(secret), "[REDACTED]")
+
+
+def _extract_online_sources(
+    input_fits: Path,
+    max_objs: int = 150,
+    border_margin: int = 8,
+    fwhm: float = 3.0,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Extract sorted 1-based `(x, y)` star coordinates locally for `solve_from_source_list`.
+
+    Version-safe across `photutils` 2.x (`xcentroid`/`ycentroid`) and 3.x (`x_centroid`/`y_centroid`).
+    Never falls back to uploading raw FITS images.
+    """
+    from astropy.stats import sigma_clipped_stats
+    try:
+        from photutils.detection import DAOStarFinder
+    except ImportError as exc:
+        raise ImportError("photutils is required for online source-list plate solving.") from exc
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with fits.open(str(input_fits), ignore_missing_end=True) as hdul:
+            if hdul[0].data is None:
+                raise ValueError(f"Input FITS has no image data: {input_fits}")
+            hdr = hdul[0].header
+            for card in hdr.cards:
+                try:
+                    card.verify("silentfix")
+                except Exception:
+                    pass
+            raw = np.squeeze(hdul[0].data)
+
+    if raw.ndim != 2 or raw.size == 0:
+        raise ValueError(f"Expected non-empty 2-D FITS image for online solve, got shape={raw.shape}")
+
+    data = np.asarray(raw, dtype=np.float64)
+    img_h, img_w = int(data.shape[0]), int(data.shape[1])
+    bad_mask = ~np.isfinite(data)
+    if bool(np.all(bad_mask)):
+        raise ValueError(f"Input FITS image is all-NaN/non-finite: {input_fits}")
+
+    _, bkg_med, bkg_std = sigma_clipped_stats(data, mask=bad_mask, sigma=3.0, maxiters=5)
+    if not (np.isfinite(bkg_med) and np.isfinite(bkg_std)) or bkg_std <= 0.0:
+        raise RuntimeError("Insufficient stars detected for online plate solve (flat/invalid sky background).")
+
+    sub = np.where(bad_mask, 0.0, data - float(bkg_med))
+    fwhm_eff = max(1.5, float(fwhm))
+    dao_params = inspect.signature(DAOStarFinder.__init__).parameters
+    extra_dao: dict[str, Any] = {}
+    if "exclude_border" in dao_params:
+        extra_dao["exclude_border"] = True
+    if "min_separation" in dao_params:
+        extra_dao["min_separation"] = 2.5 * fwhm_eff
+
+    margin = min(int(border_margin), max(0, min(img_w, img_h) // 8))
+
+    def _find_and_filter(nsigma: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        finder = DAOStarFinder(threshold=float(nsigma) * float(bkg_std), fwhm=fwhm_eff, **extra_dao)
+        tbl = finder(sub, mask=bad_mask) if "mask" in inspect.signature(finder.__call__).parameters else finder(sub)
+        if tbl is None or len(tbl) == 0:
+            return np.array([]), np.array([]), np.array([])
+
+        cols = set(tbl.colnames)
+        x_col = "xcentroid" if "xcentroid" in cols else ("x_centroid" if "x_centroid" in cols else None)
+        y_col = "ycentroid" if "ycentroid" in cols else ("y_centroid" if "y_centroid" in cols else None)
+        if x_col is None or y_col is None or "flux" not in cols:
+            raise RuntimeError(f"Unexpected DAOStarFinder table columns: {sorted(cols)}")
+
+        xv = np.asarray(tbl[x_col], dtype=np.float64)
+        yv = np.asarray(tbl[y_col], dtype=np.float64)
+        fv = np.asarray(tbl["flux"], dtype=np.float64)
+
+        keep = (
+            np.isfinite(xv)
+            & np.isfinite(yv)
+            & np.isfinite(fv)
+            & (fv > 0.0)
+            & (xv >= margin)
+            & (xv <= (img_w - 1 - margin))
+            & (yv >= margin)
+            & (yv <= (img_h - 1 - margin))
+        )
+
+        # Mild sharpness / roundness filter if columns exist and >= 4 stars survive
+        morph = keep.copy()
+        if "sharpness" in cols:
+            sh = np.asarray(tbl["sharpness"], dtype=np.float64)
+            morph &= np.isfinite(sh) & (sh >= 0.15) & (sh <= 1.2)
+        for rcol in ("roundness1", "roundness2"):
+            if rcol in cols:
+                rv = np.asarray(tbl[rcol], dtype=np.float64)
+                morph &= np.isfinite(rv) & (np.abs(rv) <= 1.5)
+        if int(np.sum(morph)) >= 4:
+            keep = morph
+
+        return xv[keep], yv[keep], fv[keep]
+
+    xs, ys, fluxes = _find_and_filter(5.0)
+    if xs.size < 6:
+        xs3, ys3, fluxes3 = _find_and_filter(3.0)
+        if xs3.size > xs.size:
+            xs, ys, fluxes = xs3, ys3, fluxes3
+
+    if xs.size < 4:
+        raise RuntimeError(
+            f"Insufficient stars detected for online plate solve (found {int(xs.size)}, need >= 4)."
+        )
+
+    order = np.argsort(fluxes)[::-1]
+    cap = max(4, int(max_objs)) if max_objs is not None else 150
+    order = order[:cap]
+    # Convert 0-based NumPy centroids -> 1-based FITS pixel coordinates
+    return xs[order] + 1.0, ys[order] + 1.0, img_w, img_h
+
+
+def _is_permanent_auth_error(exc: Exception) -> bool:
+    if isinstance(exc, ImportError):
+        return True
+    msg = (repr(exc) + " " + str(exc)).lower()
+    return any(tok in msg for tok in (
+        "401", "403", "unauthorized", "forbidden", "invalid api key",
+        "bad apikey", "login failed", "apikey is required", "not authorized",
+    ))
+
+
+def _is_transient_network_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, OSError)):
+        return True
+    cls_name = type(exc).__name__.lower()
+    msg = (repr(exc) + " " + str(exc)).lower()
+    return any(tok in cls_name or tok in msg for tok in (
+        "remotedisconnected", "chunkedencodingerror", "protocolerror",
+        "readtimeout", "connecttimeout", "connectionerror", "connectionreset",
+        "429", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
+    ))
+
+
+def _unwrap_online_result(raw_res: Any) -> tuple[Any, Any]:
+    if isinstance(raw_res, tuple) and len(raw_res) == 2:
+        return raw_res[0], raw_res[1]
+    return raw_res, None
+
+
 def _solve_astrometry_online(
     input_fits: Path,
     tmp_dir: Path,
@@ -539,6 +689,8 @@ def _solve_astrometry_online(
     dec_deg: float | None,
     search_radius_deg: float,
     timeout_sec: int,
+    max_objs: int | None = 150,
+    fwhm: float = 3.0,
 ) -> Path | None:
     from astropy import log as astropy_log
     from photpipe.runtime import resolve_astrometry_api_key
@@ -561,53 +713,141 @@ def _solve_astrometry_online(
     finally:
         astropy_log.setLevel(prev_level)
 
+    x_1based, y_1based, img_w, img_h = _extract_online_sources(
+        input_fits,
+        max_objs=int(max_objs) if max_objs is not None else 150,
+        fwhm=fwhm,
+    )
+
     print(
-        f"[Stage 4] INFO: Submitting source list to nova.astrometry.net "
+        f"[Stage 4] INFO: Submitting source list ({len(x_1based)} stars) to nova.astrometry.net "
         f"(key source={key_source}, publicly_visible='n'; note that job logs "
         "including solved RA/Dec remain accessible to anyone who knows the job ID)."
     )
 
-    ast = AstrometryNet()
-    ast.api_key = api_key
-    kwargs: dict[str, Any] = {
-        "solve_timeout": int(timeout_sec),
-        "force_image_upload": False,
-        "publicly_visible": "n",
-    }
-    if scale_arcsec is not None and scale_arcsec > 0:
-        kwargs["scale_units"] = "arcsecperpix"
-        kwargs["scale_type"] = "ul"
-        kwargs["scale_lower"] = float(scale_arcsec) * (1.0 - float(scale_tolerance))
-        kwargs["scale_upper"] = float(scale_arcsec) * (1.0 + float(scale_tolerance))
+    solve_timeout = max(10, int(timeout_sec))
+    http_timeout = min(solve_timeout, 60)
+
+    base_kwargs: dict[str, Any] = {"publicly_visible": "n"}
+    if scale_arcsec is not None and math.isfinite(float(scale_arcsec)) and float(scale_arcsec) > 0:
+        tol = max(0.01, min(0.95, float(scale_tolerance)))
+        s_lo = float(scale_arcsec) * (1.0 - tol)
+        s_hi = float(scale_arcsec) * (1.0 + tol)
+        if s_lo > 0 and s_lo < s_hi:
+            base_kwargs["scale_units"] = "arcsecperpix"
+            base_kwargs["scale_type"] = "ul"
+            base_kwargs["scale_lower"] = s_lo
+            base_kwargs["scale_upper"] = s_hi
+
+    has_radec_seed = False
     if ra_deg is not None and dec_deg is not None:
-        kwargs["center_ra"] = float(ra_deg)
-        kwargs["center_dec"] = float(dec_deg)
-        kwargs["radius"] = float(search_radius_deg)
+        ra_f, dec_f = float(ra_deg), float(dec_deg)
+        rad_f = float(search_radius_deg)
+        if math.isfinite(ra_f) and math.isfinite(dec_f) and -90.0 <= dec_f <= 90.0 and math.isfinite(rad_f) and rad_f > 0:
+            base_kwargs["center_ra"] = ra_f % 360.0
+            base_kwargs["center_dec"] = dec_f
+            base_kwargs["radius"] = rad_f
+            has_radec_seed = True
 
-    import time
+    base_kwargs = {k: v for k, v in base_kwargs.items() if v is not None}
 
-    wcs_hdr = None
-    for attempt_idx in range(2):
-        try:
-            wcs_hdr = ast.solve_from_image(str(input_fits), **kwargs)
-            break
-        except TimeoutError as exc:
-            raise TimeoutError(f"Astrometry.net online solve timed out after {int(timeout_sec)}s.") from exc
-        except Exception as exc:
-            is_transient = isinstance(exc, (ConnectionError, OSError)) or "RemoteDisconnected" in repr(exc)
-            if is_transient and attempt_idx == 0:
-                print("[Stage 4] INFO: Transient nova.astrometry.net connection reset; retrying once after 2s...")
-                time.sleep(2.0)
-                continue
-            raise
+    def _new_client() -> Any:
+        client = AstrometryNet()
+        client.api_key = api_key
+        if hasattr(client, "TIMEOUT"):
+            try:
+                client.TIMEOUT = http_timeout
+            except Exception:
+                pass
+        return client
+
+    def _submit_with_retries(run_kwargs: dict[str, Any]) -> Any:
+        backoffs = (3.0, 8.0)
+        for attempt_idx in range(3):
+            ast = _new_client()
+            sig_params = inspect.signature(ast.solve_from_source_list).parameters
+            call_kw = dict(run_kwargs)
+            call_kw["solve_timeout"] = solve_timeout
+            if "verbose" in sig_params:
+                call_kw["verbose"] = False
+            if "return_submission_id" in sig_params:
+                call_kw["return_submission_id"] = True
+            try:
+                raw_res = ast.solve_from_source_list(
+                    x_1based, y_1based, img_w, img_h, **call_kw
+                )
+                hdr_out, _ = _unwrap_online_result(raw_res)
+                return hdr_out
+            except TimeoutError as exc:
+                sub_id = exc.args[1] if len(exc.args) >= 2 and exc.args[1] is not None else None
+                if sub_id is not None and hasattr(ast, "monitor_submission"):
+                    print(
+                        f"[Stage 4] INFO: nova.astrometry.net polling timed out on submission {sub_id}; "
+                        "resuming once via monitor_submission without re-submitting..."
+                    )
+                    mon_ast = _new_client()
+                    mon_params = inspect.signature(mon_ast.monitor_submission).parameters
+                    mon_kw: dict[str, Any] = {"solve_timeout": min(solve_timeout, 120)}
+                    if "verbose" in mon_params:
+                        mon_kw["verbose"] = False
+                    if "return_submission_id" in mon_params:
+                        mon_kw["return_submission_id"] = True
+                    try:
+                        mon_res = mon_ast.monitor_submission(sub_id, **mon_kw)
+                        hdr_mon, _ = _unwrap_online_result(mon_res)
+                        return hdr_mon
+                    except TimeoutError as exc2:
+                        raise TimeoutError(
+                            f"Astrometry.net online solve timed out while resuming submission {sub_id}."
+                        ) from exc2
+                raise TimeoutError(
+                    f"Astrometry.net online solve timed out after {solve_timeout}s."
+                ) from exc
+            except Exception as exc:
+                safe_msg = _redact_secret(str(exc), api_key)
+                if _is_permanent_auth_error(exc):
+                    raise RuntimeError(
+                        f"Astrometry.net online authentication/API error ({type(exc).__name__}): {safe_msg}"
+                    ) from None
+                if _is_transient_network_error(exc) and attempt_idx < len(backoffs):
+                    delay = backoffs[attempt_idx]
+                    print(
+                        f"[Stage 4] INFO: Transient nova.astrometry.net error "
+                        f"({type(exc).__name__}: {safe_msg}); retrying in {delay:.0f}s "
+                        f"(attempt {attempt_idx + 2}/3)..."
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"Astrometry.net online solve failed ({type(exc).__name__}): {safe_msg}"
+                ) from None
+        return None
+
+    wcs_hdr = _submit_with_retries(base_kwargs)
+
+    # Clean empty result with tight radius (< 5 deg) -> widen radius once (keeping scale bounds)
+    is_empty = (not isinstance(wcs_hdr, fits.Header)) or len(wcs_hdr) == 0
+    if is_empty and has_radec_seed and float(base_kwargs["radius"]) < 5.0:
+        wider_rad = max(float(base_kwargs["radius"]) * 2.0, 5.0)
+        print(
+            f"[Stage 4] INFO: nova.astrometry.net returned no solution within {base_kwargs['radius']:.1f} deg; "
+            f"retrying once with wider {wider_rad:.1f} deg radius..."
+        )
+        wider_kwargs = dict(base_kwargs)
+        wider_kwargs["radius"] = wider_rad
+        wcs_hdr = _submit_with_retries(wider_kwargs)
 
     if not isinstance(wcs_hdr, fits.Header) or len(wcs_hdr) == 0:
         raise RuntimeError("Astrometry.net online API returned no WCS solution.")
 
     out_p = tmp_dir / "online_merged.fits"
-    with fits.open(input_fits) as h_in:
+    with fits.open(str(input_fits), ignore_missing_end=True) as h_in:
         merged_hdr = copy_wcs_cards(wcs_hdr, h_in[0].header)
-        fits.PrimaryHDU(data=h_in[0].data, header=merged_hdr).writeto(out_p, overwrite=True)
+        if not WCS(merged_hdr, naxis=2).has_celestial:
+            raise RuntimeError("Astrometry.net online API returned a non-celestial WCS header.")
+        fits.PrimaryHDU(data=h_in[0].data, header=merged_hdr).writeto(
+            str(out_p), overwrite=True, output_verify="silentfix"
+        )
     return out_p
 
 
@@ -692,7 +932,10 @@ def plate_solve_image(
             elif solver_name == "ref_image":
                 cand_fits = _solve_ref_image(in_p, tmp_dir, ref_img)
             elif solver_name == "astrometry_online":
-                cand_fits = _solve_astrometry_online(in_p, tmp_dir, site_cfg, scale_as, scale_tol, ra_seed, dec_seed, search_rad, timeout_sec)
+                cand_fits = _solve_astrometry_online(
+                    in_p, tmp_dir, site_cfg, scale_as, scale_tol, ra_seed, dec_seed, search_rad, timeout_sec,
+                    max_objs=int(max_objs) if max_objs is not None else 150,
+                )
                 if cand_fits is None:
                     attempts.append({"solver": solver_name, "status": "skipped", "detail": "no API key configured"})
                     continue

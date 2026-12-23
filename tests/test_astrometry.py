@@ -373,62 +373,259 @@ class TestAstrometry(unittest.TestCase):
                 astro_mod.plate_solve_image(solved_in, self.tmp / "force_out.fits", self.run_cfg, self.site, self.inst, force=True)
             self.assertIn("forced_called", str(ctx.exception))
 
+    def _write_synthetic_star_fits(self, path: Path, shape=(256, 256), n_stars=15, snr_scale=1.0, add_border_spikes=True):
+        rng = np.random.default_rng(123)
+        ny, nx = shape
+        yy, xx = np.mgrid[:ny, :nx]
+        # Smooth fringe/gradient background
+        img = (500.0 + 12.0 * np.sin(xx / 25.0) + rng.normal(0.0, 3.0, size=shape)).astype(np.float64)
+        star_xy = []
+        for i in range(n_stars):
+            cx = 28.0 + (i % 5) * 45.0
+            cy = 28.0 + (i // 5) * 45.0
+            amp = (120.0 + i * 35.0) * snr_scale
+            img += amp * np.exp(-0.5 * ((xx - cx) ** 2 + (yy - cy) ** 2) / (1.3 ** 2))
+            star_xy.append((cx, cy, amp))
+        if add_border_spikes:
+            # Bright hot pixels near border (must be filtered out)
+            img[2, 2] = 50000.0
+            img[ny - 2, nx - 2] = 50000.0
+            img[3, nx // 2] = np.nan
+        _write_fits(path, shape=shape)
+        fits.PrimaryHDU(data=img.astype(np.float32)).writeto(str(path), overwrite=True)
+        return star_xy
+
+    def test_extract_online_sources_filtering_sorting_versions_and_edge_cases(self):
+        from astropy.table import Table
+
+        # 1. Synthetic star field with fringe + border spikes -> 1-based, flux-sorted, capped
+        star_fits = self.tmp / "stars.fits"
+        self._write_synthetic_star_fits(star_fits, shape=(256, 256), n_stars=15, add_border_spikes=True)
+        x1, y1, w, h = astro_mod._extract_online_sources(star_fits, max_objs=10, border_margin=8, fwhm=3.0)
+        self.assertEqual((w, h), (256, 256))
+        self.assertEqual(len(x1), 10)
+        self.assertTrue(np.all(x1 >= 9.0) and np.all(x1 <= 248.0))
+        self.assertTrue(np.all(y1 >= 9.0) and np.all(y1 <= 248.0))
+        # Brightest star was i=14 at (28 + 4*45, 28 + 2*45) = (208, 118) -> 1-based (209, 119)
+        self.assertAlmostEqual(float(x1[0]), 209.0, delta=1.5)
+        self.assertAlmostEqual(float(y1[0]), 119.0, delta=1.5)
+
+        # 2. Both photutils 2.x (xcentroid/ycentroid) and 3.x (x_centroid/y_centroid) column names
+        for xk, yk in (("xcentroid", "ycentroid"), ("x_centroid", "y_centroid")):
+            fake_tbl = Table({
+                xk: [20.0, 50.0, 80.0, 110.0, 140.0],
+                yk: [25.0, 55.0, 85.0, 115.0, 145.0],
+                "flux": [10.0, 50.0, 30.0, 90.0, 20.0],
+            })
+            with mock.patch("photutils.detection.DAOStarFinder", return_value=lambda *a, **kw: fake_tbl):
+                xs, ys, _, _ = astro_mod._extract_online_sources(star_fits, max_objs=4)
+            self.assertEqual(len(xs), 4)
+            self.assertAlmostEqual(float(xs[0]), 111.0, places=3)  # flux=90 -> x=110 + 1
+
+        # 3. DAOStarFinder returning None -> clean RuntimeError (never TypeError)
+        with mock.patch("photutils.detection.DAOStarFinder", return_value=lambda *a, **kw: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod._extract_online_sources(star_fits)
+        self.assertIn("Insufficient stars", str(ctx.exception))
+
+        # 4. All-NaN image -> clean ValueError
+        nan_fits = self.tmp / "all_nan.fits"
+        fits.PrimaryHDU(data=np.full((64, 64), np.nan, dtype=np.float32)).writeto(str(nan_fits), overwrite=True)
+        with self.assertRaises(ValueError):
+            astro_mod._extract_online_sources(nan_fits)
+
+        # 5. Low-SNR retry: 5-sigma returns 2 stars (< 6), 3-sigma returns 6 stars -> succeeds
+        calls = []
+        tbl_2 = Table({"xcentroid": [30.0, 60.0], "ycentroid": [30.0, 60.0], "flux": [50.0, 40.0]})
+        tbl_6 = Table({
+            "xcentroid": [30.0, 60.0, 90.0, 120.0, 150.0, 180.0],
+            "ycentroid": [30.0, 60.0, 90.0, 120.0, 150.0, 180.0],
+            "flux": [50.0, 40.0, 30.0, 25.0, 20.0, 15.0],
+        })
+
+        def _fake_finder_cls(threshold, fwhm, **kw):
+            calls.append(threshold)
+            return lambda *a, **k: tbl_2 if len(calls) == 1 else tbl_6
+
+        with mock.patch("photutils.detection.DAOStarFinder", side_effect=_fake_finder_cls):
+            xs_low, _, _, _ = astro_mod._extract_online_sources(star_fits)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(xs_low), 6)
+
     def test_online_solver_skips_without_key_and_handles_outcomes(self):
         import types
         from astropy import log as astropy_log
 
         in_fits = self.tmp / "stack_online.fits"
-        _write_fits(in_fits, (494, 494))
+        self._write_synthetic_star_fits(in_fits, shape=(256, 256), n_stars=15)
         tmp_dir = self.tmp / "online_tmp"
         tmp_dir.mkdir()
+        valid_wcs = _make_tan_wcs_header((256, 256), scale_arcsec=0.64)
 
         # 1. Missing key -> returns None cleanly (skipped, no exception)
         with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=(None, "missing")):
             out_none = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
         self.assertIsNone(out_none)
 
-        # 2. Valid key -> passes force_image_upload=False, publicly_visible='n', restores astropy.log level
+        # 2. Valid key -> calls solve_from_source_list (NEVER solve_from_image), restores astropy.log level
         seen_kwargs = {}
         orig_level = astropy_log.level
 
         class _FakeANet:
+            TIMEOUT = 120
             api_key = None
 
-            def solve_from_image(self, path, **kw):
+            def solve_from_image(self, *a, **kw):
+                raise AssertionError("solve_from_image must never be called")
+
+            def solve_from_source_list(self, x, y, w, h, *, solve_timeout=120, verbose=True, return_submission_id=False, **kw):
                 seen_kwargs.update(kw)
-                return _make_tan_wcs_header((494, 494), scale_arcsec=0.64)
+                seen_kwargs["_timeout_attr"] = self.TIMEOUT
+                seen_kwargs["_return_sub_id"] = return_submission_id
+                seen_kwargs["_n_stars"] = len(x)
+                return (valid_wcs, 999) if return_submission_id else valid_wcs
 
         fake_mod = types.SimpleNamespace(AstrometryNet=_FakeANet)
-        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
              mock.patch.dict(sys.modules, {"astroquery.astrometry_net": fake_mod}):
-            out_ok = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+            out_ok = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 90)
         self.assertTrue(out_ok is not None and out_ok.is_file())
-        self.assertIs(seen_kwargs.get("force_image_upload"), False)
         self.assertEqual(seen_kwargs.get("publicly_visible"), "n")
+        self.assertEqual(seen_kwargs.get("_timeout_attr"), 60)
+        self.assertTrue(seen_kwargs.get("_return_sub_id"))
+        self.assertGreaterEqual(seen_kwargs.get("_n_stars", 0), 10)
         self.assertEqual(astropy_log.level, orig_level)
 
-        # 3. Empty dict -> RuntimeError; TimeoutError -> TimeoutError
-        class _EmptyANet:
+        # 3. RemoteDisconnected on attempt 1 -> creates FRESH AstrometryNet instance on attempt 2 & succeeds
+        instances = []
+
+        class _FlakyANet:
+            TIMEOUT = 120
             api_key = None
 
-            def solve_from_image(self, path, **kw):
+            def __init__(self):
+                instances.append(self)
+
+            def solve_from_source_list(self, x, y, w, h, *, solve_timeout=120, verbose=True, return_submission_id=False, **kw):
+                if len(instances) == 1:
+                    raise ConnectionError("RemoteDisconnected('Remote end closed connection')")
+                return (valid_wcs, 1001)
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_FlakyANet)}), \
+             mock.patch("photpipe.astrometry.time.sleep") as mock_sleep:
+            out_flaky = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertTrue(out_flaky is not None and out_flaky.is_file())
+        self.assertEqual(len(instances), 2)
+        self.assertIsNot(instances[0], instances[1])
+        mock_sleep.assert_called_once_with(3.0)
+
+        # 4. Exhausted transient RemoteDisconnected -> 3 attempts, fails cleanly without leaking API key
+        fail_count = [0]
+
+        class _AlwaysDropANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
+                fail_count[0] += 1
+                raise ConnectionError("RemoteDisconnected with key SUPER_SECRET_KEY")
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_AlwaysDropANet)}), \
+             mock.patch("photpipe.astrometry.time.sleep") as mock_sleep:
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertEqual(fail_count[0], 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertNotIn("SUPER_SECRET_KEY", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+        # 5. TimeoutError with submission_id -> resumes via monitor_submission without duplicate submit
+        sub_calls = [0]
+        mon_calls = []
+
+        class _ResumeTimeoutANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
+                sub_calls[0] += 1
+                raise TimeoutError("timed out", 123456)
+
+            def monitor_submission(self, sub_id, *, solve_timeout=120, verbose=True, return_submission_id=False):
+                mon_calls.append(sub_id)
+                return (valid_wcs, sub_id)
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_ResumeTimeoutANet)}):
+            out_res = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertTrue(out_res is not None and out_res.is_file())
+        self.assertEqual(sub_calls[0], 1)
+        self.assertEqual(mon_calls, [123456])
+
+        # 6. Clean {} with tight radius (< 5 deg) -> widens radius once and succeeds; persistent {} raises RuntimeError
+        radii_seen = []
+
+        class _WidenOkANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
+                radii_seen.append(kw.get("radius"))
+                return {} if len(radii_seen) == 1 else (valid_wcs, 2002)
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_WidenOkANet)}):
+            out_wide = astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertTrue(out_wide is not None and out_wide.is_file())
+        self.assertEqual(radii_seen, [2.0, 5.0])
+
+        class _EmptyANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
                 return {}
 
-        class _TimeoutANet:
-            api_key = None
-
-            def solve_from_image(self, path, **kw):
-                raise TimeoutError("timed out")
-
-        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
              mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_EmptyANet)}):
             with self.assertRaises(RuntimeError):
                 astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
 
-        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("FAKE_KEY", "keyring")), \
-             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_TimeoutANet)}):
-            with self.assertRaises(TimeoutError):
+        # 7. Permanent auth error -> fails fast (1 attempt, 0 sleeps, key redacted)
+        auth_calls = [0]
+
+        class _AuthFailANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
+                auth_calls[0] += 1
+                raise RuntimeError("401 Unauthorized: invalid api key SUPER_SECRET_KEY")
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_AuthFailANet)}), \
+             mock.patch("photpipe.astrometry.time.sleep") as mock_sleep:
+            with self.assertRaises(RuntimeError) as ctx:
                 astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertEqual(auth_calls[0], 1)
+        mock_sleep.assert_not_called()
+        self.assertNotIn("SUPER_SECRET_KEY", str(ctx.exception))
+
+        # 8. Non-celestial degenerate fits.Header -> rejected cleanly
+        class _BadHdrANet:
+            TIMEOUT = 120
+            api_key = None
+
+            def solve_from_source_list(self, *a, **kw):
+                return fits.Header({"COMMENT": "not a wcs"})
+
+        with mock.patch("photpipe.runtime.resolve_astrometry_api_key", return_value=("SUPER_SECRET_KEY", "keyring")), \
+             mock.patch.dict(sys.modules, {"astroquery.astrometry_net": types.SimpleNamespace(AstrometryNet=_BadHdrANet)}):
+            with self.assertRaises(RuntimeError) as ctx:
+                astro_mod._solve_astrometry_online(in_fits, tmp_dir, {}, 0.64, 0.15, 248.7, 26.5, 2.0, 60)
+        self.assertIn("non-celestial", str(ctx.exception))
 
 
 if __name__ == "__main__":
