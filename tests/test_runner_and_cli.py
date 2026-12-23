@@ -719,6 +719,8 @@ class TestRunnerAndCli(unittest.TestCase):
                     dry_run=False,
                 )
             self.assertEqual(ap_run["returncode"], 0)
+            self.assertTrue(Path(ap_run["run_log"]).is_file())
+            self.assertIn("START AutoPhOT", Path(ap_run["run_log"]).read_text(encoding="utf-8"))
             for band in ("I", "R", "V"):
                 self.assertTrue((ap_run["ap_work"] / f"2023032930_{band}_wcs.fits").is_file())
 

@@ -737,8 +737,38 @@ def prepare_and_run_autophot(
         "[cfg[k].update(v) if isinstance(v, dict) and isinstance(cfg.get(k), dict) else cfg.__setitem__(k, v) for k, v in u.items()]; "
         "ap.run_photometry(cfg)"
     )
+    import sys
+
     cmd = list(env_info["cmd_prefix"]) + ["-c", driver_code]
-    proc = subprocess.run(cmd, cwd=str(ap_work), env=env)
+    ap_log = ap_work / "autophot_run.log"
+    ts_start = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, cwd=str(ap_work), env=env, capture_output=True, text=True)
+    elapsed = time.monotonic() - t0
+    ts_end = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    raw_out = getattr(proc, "stdout", None)
+    raw_err = getattr(proc, "stderr", None)
+    out_txt = raw_out if isinstance(raw_out, str) else ""
+    err_txt = raw_err if isinstance(raw_err, str) else ""
+    if out_txt:
+        print(out_txt, end="" if out_txt.endswith("\n") else "\n")
+    if err_txt:
+        print(err_txt, end="" if err_txt.endswith("\n") else "\n", file=sys.stderr)
+    with ap_log.open("a", encoding="utf-8") as lfh:
+        lfh.write(f"\n[{ts_start}] START AutoPhOT ({ap_name})\n")
+        lfh.write(f"  CWD: {ap_work}\n")
+        lfh.write(f"  CMD: {' '.join(cmd)}\n")
+        if out_txt:
+            lfh.write(out_txt + ("" if out_txt.endswith("\n") else "\n"))
+        if err_txt:
+            lfh.write(err_txt + ("" if err_txt.endswith("\n") else "\n"))
+        lfh.write(f"[{ts_end}] END AutoPhOT | rc={int(proc.returncode)} | elapsed={elapsed:.1f}s\n")
+    if red_dir.is_dir():
+        try:
+            shutil.copy2(ap_log, red_dir / "autophot_run.log")
+        except Exception:
+            pass
+    result["run_log"] = str(ap_log)
     result["returncode"] = int(proc.returncode)
 
     # Hard post-run verification: refuse silent fallback to unsubtracted stacks when --subtract is True

@@ -219,6 +219,204 @@ def _parse_bool_flag(val: Any) -> bool:
     return s in ("true", "1", "yes", "y", "t")
 
 
+def _parse_autophot_calib_csv(
+    calib_csv: Path,
+    band: str,
+    zp_psf: float,
+) -> list[dict[str, float]]:
+    """Parse AutoPhOT `Calib_<stem>.csv` (skipping leading `#` metadata lines)."""
+    if not calib_csv.is_file():
+        return []
+    lines = [
+        ln for ln in calib_csv.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if len(lines) < 2:
+        return []
+
+    import csv
+
+    stars: list[dict[str, float]] = []
+    reader = csv.DictReader(lines)
+    inst_psf_col = f"inst_{band}_PSF"
+    inst_ap_col = f"inst_{band}_AP"
+    for r in reader:
+        try:
+            m_ref = float(r.get(band, "nan"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(m_ref):
+            continue
+        m_inst = float("nan")
+        for col in (inst_psf_col, inst_ap_col):
+            try:
+                v = float(r.get(col, "nan"))
+                if math.isfinite(v):
+                    m_inst = v
+                    break
+            except (TypeError, ValueError):
+                pass
+        if not math.isfinite(m_inst):
+            continue
+        zp_star = m_ref - m_inst
+        dzp = (zp_star - zp_psf) if math.isfinite(zp_psf) else float("nan")
+
+        def _f(k: str) -> float:
+            try:
+                v = float(r.get(k, "nan"))
+                return v if math.isfinite(v) else float("nan")
+            except (TypeError, ValueError):
+                return float("nan")
+
+        stars.append({
+            "ra": _f("RA"),
+            "dec": _f("DEC"),
+            "m_inst": m_inst,
+            "m_ref": m_ref,
+            "zp_star": zp_star,
+            "dzp": dzp,
+            "snr_psf": _f("snr_psf"),
+            "rchi2": _f("reduced_chi2"),
+        })
+    return stars
+
+
+def write_autophot_pipeline_log(
+    row: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    reliability: Mapping[str, Any],
+    artifacts: Mapping[str, Any],
+    log_path: str | Path,
+    calib_csv: Path | None = None,
+    target_ra: float | None = None,
+    target_dec: float | None = None,
+    subtract_requested: bool = False,
+) -> Path:
+    """Write a DAOPHOT-style structured `<stem>_autophot_pipeline.log` for an AutoPhOT run."""
+    import datetime
+
+    def _f(k: str) -> float:
+        try:
+            v = float(row.get(k, "nan"))
+            return v if math.isfinite(v) else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
+
+    def _fmt(v: float, fmt: str = ".3f", fallback: str = "N/A") -> str:
+        return format(v, fmt) if math.isfinite(v) else fallback
+
+    out = Path(log_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    tname = str(summary.get("target_name") or "Transient")
+    band = str(summary.get("filter_band") or row.get("filter") or "?")
+    sci_mode = str(summary.get("science_mode") or "grb")
+    sub_tag = "SUBTRACT" if subtract_requested else "DIRECT"
+    zp_psf = _f("zp_psf")
+    zp_psf_err = _f("zp_psf_err")
+    zp_ap = _f("zp_ap")
+    zp_ap_err = _f("zp_ap_err")
+    fwhm_px = _f("fwhm_psf") if math.isfinite(_f("fwhm_psf")) else _f("image_fwhm")
+    fwhm_as = summary.get("fwhm_arcsec")
+    fwhm_as_f = float(fwhm_as) if fwhm_as is not None and math.isfinite(float(fwhm_as)) else float("nan")
+
+    lines: list[str] = [
+        "==================================================",
+        f" PIPELINE RUN: {tname} @ {ts}",
+        "==================================================",
+        f"Run Mode    : AutoPhOT ({sub_tag})",
+        f"Science Mode: {sci_mode}",
+        f"Filter      : {band}",
+        f"Input file  : {row.get('filename_path') or row.get('filename') or 'N/A'}",
+        f"Calibration : {row.get('zp_ref') or 'N/A'} ({row.get('magsys') or 'N/A'})",
+        f"DATE-OBS    : {row.get('date') or 'N/A'} (MJD={_fmt(_f('mjd'), '.5f')})",
+        f"Telescope   : {row.get('telescope') or 'N/A'} / {row.get('instrument') or 'N/A'} "
+        f"(EXPTIME={_fmt(_f('exposure_time'), '.1f')}s, AIRMASS={_fmt(_f('airmass'), '.3f')})",
+    ]
+    if target_ra is not None and target_dec is not None:
+        lines.append(f"Target (Cfg): RA={float(target_ra):.6f}°, Dec={float(target_dec):+.6f}°")
+    ra_fit, dec_fit = _f("ra"), _f("dec")
+    xpix, ypix = _f("xpix"), _f("ypix")
+    delta_as = summary.get("delta_pos_arcsec")
+    delta_f = float(delta_as) if delta_as is not None and math.isfinite(float(delta_as)) else float("nan")
+    if math.isfinite(ra_fit) and math.isfinite(dec_fit):
+        lines.append(
+            f"Fitted Pos  : RA={ra_fit:.6f}°, Dec={dec_fit:+.6f}° "
+            f"[X={_fmt(xpix, '.2f')}, Y={_fmt(ypix, '.2f')}, Δ={_fmt(delta_f, '.2f')}\"]"
+        )
+
+    lines.extend([
+        "",
+        "--- IMAGE QUALITY SUMMARY ---",
+        f"FWHM (PSF)  : {_fmt(fwhm_px, '.2f')} px ({_fmt(fwhm_as_f, '.2f')}\")",
+        f"FWHM (Img)  : {_fmt(_f('image_fwhm'), '.2f')} px",
+        f"PSF Model   : {row.get('psf_model') or 'N/A'}",
+        f"Background  : {row.get('background_method') or 'N/A'} (resid_sigma={_fmt(_f('background_residual_sigma'), '.2f')})",
+        f"Subtraction : applied={bool(summary.get('subtraction_applied', False))} (backend={row.get('sub_backend') or 'none'})",
+        "",
+        "--- ZERO POINT CALIBRATION ---",
+        f"Zero Point (PSF): {_fmt(zp_psf, '.4f')} ± {_fmt(zp_psf_err, '.4f')} "
+        f"(N={row.get('zp_psf_nsrc') or 'N/A'}, N_eff={_fmt(_f('zp_psf_neff'), '.1f')})",
+        f"Zero Point (AP) : {_fmt(zp_ap, '.4f')} ± {_fmt(zp_ap_err, '.4f')} "
+        f"(N={row.get('zp_ap_nsrc') or 'N/A'}, N_eff={_fmt(_f('zp_ap_neff'), '.1f')})",
+        f"AP-PSF Offset   : {_fmt(_f('zp_ap_psf_offset'), '+.4f')} ± {_fmt(_f('zp_ap_psf_offset_err'), '.4f')}",
+        f"Color Term      : applied={row.get('has_color_term') or 'False'} | "
+        f"C_psf={_fmt(_f('color_term_psf'), '+.4f')} ± {_fmt(_f('color_term_psf_err'), '.4f')} | "
+        f"C_ap={_fmt(_f('color_term_ap'), '+.4f')} ± {_fmt(_f('color_term_ap_err'), '.4f')} "
+        f"(index={row.get('color_index') or 'N/A'})",
+    ])
+
+    stars = _parse_autophot_calib_csv(calib_csv, band, zp_psf) if calib_csv is not None else []
+    if stars:
+        lines.append(f"\nCalibration Stars ({len(stars)} matched from {calib_csv.name}):")
+        lines.append(
+            f"{'#':<4} | {'RA':<11} | {'Dec':<11} | {'m_inst':<9} | {'m_ref(cat)':<10} | "
+            f"{'ZP_star':<9} | {'ΔZP':<8} | {'SNR_psf':<8} | {'rCHI2':<7}"
+        )
+        lines.append("-" * 97)
+        for i, st in enumerate(stars, 1):
+            lines.append(
+                f"{i:<4} | {_fmt(st['ra'], '.6f'):<11} | {_fmt(st['dec'], '+.6f'):<11} | "
+                f"{_fmt(st['m_inst'], '.3f'):<9} | {_fmt(st['m_ref'], '.3f'):<10} | "
+                f"{_fmt(st['zp_star'], '.4f'):<9} | {_fmt(st['dzp'], '+.4f'):<8} | "
+                f"{_fmt(st['snr_psf'], '.1f'):<8} | {_fmt(st['rchi2'], '.2f'):<7}"
+            )
+    lines.append(f"\n  Master ZP (PSF) = {_fmt(zp_psf, '.4f')} ± {_fmt(zp_psf_err, '.4f')}")
+
+    det = bool(summary.get("detected", False))
+    lines.extend([
+        "",
+        "--- PHOTOMETRY RESULTS ---",
+        f"Result          : {'DETECTED' if det else 'NON-DETECTION'} "
+        f"(reason={row.get('detection_reason') or 'N/A'}, epoch_verdict={row.get('epoch_verdict') or 'N/A'})",
+        f"FINAL PSF MAG   : {_fmt(_f('mag_psf'), '.3f')} ± {_fmt(_f('mag_psf_err'), '.3f')} mag ({band}-band) "
+        f"[SNR={_fmt(_f('snr_psf'), '.2f')}]",
+        f"FINAL AP MAG    : {_fmt(_f('mag_ap'), '.3f')} ± {_fmt(_f('mag_ap_err'), '.3f')} mag ({band}-band) "
+        f"[SNR={_fmt(_f('snr_ap'), '.2f')}]",
+        f"Instrumental PSF: {_fmt(_f('inst_mag_psf'), '.3f')} ± {_fmt(_f('inst_mag_psf_err'), '.3f')} | "
+        f"AP: {_fmt(_f('inst_mag_ap'), '.3f')} ± {_fmt(_f('inst_mag_ap_err'), '.3f')}",
+        f"Upper Limits    : 3σ={_fmt(_f('limiting_mag_3s2n'), '.3f')}, "
+        f"5σ={_fmt(_f('limiting_mag_5s2n'), '.3f')}, limiting_mag={_fmt(_f('limiting_mag'), '.3f')}",
+        f"Reduced CHI2    : {_fmt(_f('reduced_chi2'), '.2f')}",
+        f"Flags           : photometry={row.get('photometry_flags') or 'none'} | quality={row.get('quality_flags') or 'none'}",
+        "",
+        "--- RELIABILITY AUDIT ---",
+        f"Verdict         : {reliability.get('verdict', 'N/A')}",
+        f"Recommendation  : {reliability.get('recommended_result', 'N/A')}",
+    ])
+    for chk in reliability.get("checks") or []:
+        sev = str(chk.get("severity") or "info").upper()
+        if sev in ("CRITICAL", "WARNING"):
+            lines.append(f"  [{sev}] {chk.get('code')}: {chk.get('message')}")
+    if artifacts:
+        lines.append(f"Plots found     : {len(artifacts)} artifact(s)")
+    lines.append("")
+
+    with out.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return out
+
+
 def audit_autophot_reduced_dir(
     red_dir: str | Path,
     target_name: str = "Transient",
@@ -335,6 +533,26 @@ def audit_autophot_reduced_dir(
             sum_json.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
             rep_md = dest_dir / f"{stem}_autophot_report.md"
             write_markdown_report(summary, rel, arts, rep_md)
-            rows.append({"stem": stem, "filter": band, "reliability": rel, "summary_json": str(sum_json), "report_md": str(rep_md)})
+            calib_csv = rdir / stem / f"Calib_{stem}.csv"
+            pipe_log = dest_dir / f"{stem}_autophot_pipeline.log"
+            write_autophot_pipeline_log(
+                row=row,
+                summary=summary,
+                reliability=rel,
+                artifacts=arts,
+                log_path=pipe_log,
+                calib_csv=calib_csv if calib_csv.is_file() else None,
+                target_ra=target_ra,
+                target_dec=target_dec,
+                subtract_requested=subtract_requested,
+            )
+            rows.append({
+                "stem": stem,
+                "filter": band,
+                "reliability": rel,
+                "summary_json": str(sum_json),
+                "report_md": str(rep_md),
+                "pipeline_log": str(pipe_log),
+            })
 
     return rows

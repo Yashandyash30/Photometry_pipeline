@@ -280,6 +280,56 @@ class TestReliabilityAndReport(unittest.TestCase):
             self.assertIn("NGC253_R/PSF_Image_NGC253_R.png", txt)
             self.assertIn("NGC253_R/Zeropoint_NGC253_R.png", txt)
 
+    def test_autophot_pipeline_log_matches_daophot_sections_and_calib_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "autophot_direct_REDUCED"
+            stem_dir = rdir / "GRB_r_wcs"
+            stem_dir.mkdir(parents=True)
+            (stem_dir / "Zeropoint_GRB_r_wcs.png").write_bytes(b"png")
+            (stem_dir / "Calib_GRB_r_wcs.csv").write_text(
+                "# Output dictionary\n"
+                "#filename: GRB_r_wcs\n"
+                "RA,DEC,r,r_err,inst_r_PSF,inst_r_PSF_err,snr_psf,reduced_chi2\n"
+                "248.646069,26.684278,18.013,0.004,-9.714,0.012,85.2,1.15\n"
+                "248.651234,26.690111,18.540,0.006,-9.190,0.018,62.4,1.08\n",
+                encoding="utf-8",
+            )
+            (rdir / "LightCurve_Output.csv").write_text(
+                "filename,filename_path,date,mjd,filter,is_detection,preformsubtractioned,"
+                "fwhm_psf,image_fwhm,psf_model,background_method,background_residual_sigma,"
+                "snr_psf,snr_ap,mag_psf,mag_psf_err,mag_ap,mag_ap_err,"
+                "inst_mag_psf,inst_mag_psf_err,inst_mag_ap,inst_mag_ap_err,"
+                "limiting_mag_3s2n,limiting_mag_5s2n,limiting_mag,zp_psf,zp_psf_err,zp_psf_nsrc,zp_psf_neff,"
+                "zp_ap,zp_ap_err,zp_ap_nsrc,zp_ap_neff,zp_ap_psf_offset,zp_ap_psf_offset_err,"
+                "zp_ref,magsys,has_color_term,color_term_psf,color_term_psf_err,color_term_ap,color_term_ap_err,color_index,"
+                "ra,dec,xpix,ypix,separation,reduced_chi2,telescope,instrument,exposure_time,airmass,"
+                "detection_reason,epoch_verdict,photometry_flags,quality_flags\n"
+                "GRB_r_wcs,/tmp/GRB_r_wcs.fits,2026-10-14 19:55:29,61327.83020,r,True,False,"
+                "3.81,3.81,epsf,mesh,1.01,12.5,10.2,21.45,0.09,21.30,0.11,"
+                "-6.277,0.088,-6.339,0.108,22.80,22.25,22.80,27.727,0.021,61,33.3,"
+                "27.639,0.024,61,10.1,-0.088,0.007,pan_starrs_r,abmag,False,NaN,NaN,NaN,NaN,NaN,"
+                "248.74775,26.58261,967.5,964.4,0.12,1.12,3.6m DOT,dot_adfosc_2x2,300.0,1.05,"
+                "primary_snr,ok,0,0\n",
+                encoding="utf-8",
+            )
+            rows = audit_autophot_reduced_dir(
+                rdir, target_name="GRB261010A", target_ra=248.74775, target_dec=26.58261, mode="grb"
+            )
+            self.assertEqual(len(rows), 1)
+            plog = Path(rows[0]["pipeline_log"])
+            self.assertEqual(plog.name, "GRB_r_wcs_autophot_pipeline.log")
+            self.assertTrue(plog.is_file())
+            ltxt = plog.read_text(encoding="utf-8")
+            self.assertIn("PIPELINE RUN: GRB261010A", ltxt)
+            self.assertIn("--- IMAGE QUALITY SUMMARY ---", ltxt)
+            self.assertIn("--- ZERO POINT CALIBRATION ---", ltxt)
+            self.assertIn("Calibration Stars (2 matched from Calib_GRB_r_wcs.csv):", ltxt)
+            self.assertIn("248.646069", ltxt)
+            self.assertIn("27.7270", ltxt)
+            self.assertIn("--- PHOTOMETRY RESULTS ---", ltxt)
+            self.assertIn("FINAL PSF MAG   : 21.450 ± 0.090 mag (r-band)", ltxt)
+            self.assertIn("--- RELIABILITY AUDIT ---", ltxt)
+
 
 if __name__ == "__main__":
     unittest.main()
