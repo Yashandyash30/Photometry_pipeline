@@ -430,6 +430,7 @@ import numpy as np
 from astropy.io import fits
 from photpipe.trim import (
     detect_overscan_trim,
+    save_trim_diagnostic_plot as _pp_save_trim_plot,
     trim_frame_list as _pp_trim_frame_list,
     _open_fits_2d,
 )
@@ -497,6 +498,20 @@ def _resolve_and_apply_trim(bias_list, flat_list, sci_2d_list):
         f"[Trim] Resolved margins: top={TRIM_TOP}, right={TRIM_RIGHT}, bottom={TRIM_BOTTOM}, left={TRIM_LEFT} "
         f"(mode={TRIM_MODE}, max_px={TRIM_MAX_PX}, source={_TRIM_SOURCE})"
     )
+    _trim_png_out = _pp_save_trim_plot(
+        os.path.join(_OUTPUT_ROOT, 'stage1_trim_check.png'),
+        science_file=sci_2d_list[0] if sci_2d_list else None,
+        flat_file=flat_list[0] if flat_list else None,
+        bias_file=bias_list[0] if bias_list else None,
+        trim_bottom=TRIM_BOTTOM,
+        trim_left=TRIM_LEFT,
+        trim_top=TRIM_TOP,
+        trim_right=TRIM_RIGHT,
+        source=_TRIM_SOURCE,
+        warnings_list=res.get('warnings') or [],
+    )
+    if _trim_png_out is not None:
+        print(f"  [Output] Trim check PNG -> {_trim_png_out}")
     if TRIM_BOTTOM == 0 and TRIM_LEFT == 0 and TRIM_TOP == 0 and TRIM_RIGHT == 0:
         print("ℹ️  Resolved trim margins are all 0 — skipping redundant trim writes.")
         return list(bias_list), list(flat_list), list(sci_2d_list)
@@ -523,6 +538,17 @@ if ENABLE_TRIM and SCIENCE_INPUT_MODE == 'unstacked':
     )
 elif not ENABLE_TRIM:
     print("ℹ️  ENABLE_TRIM = False — edge trimming step skipped.")
+    if SCIENCE_INPUT_MODE == 'unstacked':
+        _trim_png_out = _pp_save_trim_plot(
+            os.path.join(_OUTPUT_ROOT, 'stage1_trim_check.png'),
+            science_file=RAW_SCIENCE_FILES[0] if RAW_SCIENCE_FILES else None,
+            flat_file=RAW_FLAT_FILES[0] if RAW_FLAT_FILES else None,
+            bias_file=RAW_BIAS_FILES[0] if RAW_BIAS_FILES else None,
+            trim_bottom=0, trim_left=0, trim_top=0, trim_right=0,
+            source='disabled',
+        )
+        if _trim_png_out is not None:
+            print(f"  [Output] Trim check PNG -> {_trim_png_out}")
 else:
     print("ℹ️  Cube mode detected — trim margins will be resolved and applied after Cell 4 cube unpacking.")
 
@@ -572,6 +598,17 @@ if SCIENCE_INPUT_MODE == 'cube':
         )
     else:
         ACTIVE_SCIENCE_FILES = _sliced_sci
+        if not ENABLE_TRIM:
+            _trim_png_out = _pp_save_trim_plot(
+                os.path.join(_OUTPUT_ROOT, 'stage1_trim_check.png'),
+                science_file=_sliced_sci[0] if _sliced_sci else None,
+                flat_file=RAW_FLAT_FILES[0] if RAW_FLAT_FILES else None,
+                bias_file=RAW_BIAS_FILES[0] if RAW_BIAS_FILES else None,
+                trim_bottom=0, trim_left=0, trim_top=0, trim_right=0,
+                source='disabled',
+            )
+            if _trim_png_out is not None:
+                print(f"  [Output] Trim check PNG -> {_trim_png_out}")
 
 elif SCIENCE_INPUT_MODE == 'unstacked':
     print("ℹ️  Mode = 'unstacked' — imslice step skipped.")

@@ -527,3 +527,92 @@ def trim_frame_list(
         trim_fits_frame(fpath, out_path, trim_bottom=b, trim_left=l, trim_top=t, trim_right=r)
         trimmed_paths.append(str(out_path))
     return trimmed_paths
+
+
+def save_trim_diagnostic_plot(
+    out_path: str | Path,
+    science_file: str | Path | None = None,
+    flat_file: str | Path | None = None,
+    bias_file: str | Path | None = None,
+    trim_bottom: int = 0,
+    trim_left: int = 0,
+    trim_top: int = 0,
+    trim_right: int = 0,
+    source: str = "none",
+    warnings_list: Sequence[str] | None = None,
+) -> Path | None:
+    """Save a headless-safe 1-to-3 panel Stage 1 trim diagnostic PNG with dashed red trim lines.
+
+    Gracefully handles missing frame types, truncated/unquoted FITS headers, and headless
+    environments (uses Matplotlib `Figure` / `FigureCanvasAgg` directly without modifying
+    global pyplot state). Never raises on plotting errors (returns None with a warning).
+    """
+    panels: list[tuple[str, Path, np.ndarray]] = []
+    for label, cand in (("Science", science_file), ("Flat", flat_file), ("Bias", bias_file)):
+        if cand is None:
+            continue
+        p = Path(cand)
+        if not p.is_file():
+            continue
+        loaded = _open_fits_2d(p)
+        if loaded is not None:
+            panels.append((label, p, loaded[0]))
+
+    if not panels:
+        return None
+
+    try:
+        from astropy.visualization import ZScaleInterval
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        b, l, t, r = int(trim_bottom), int(trim_left), int(trim_top), int(trim_right)
+        n_pan = len(panels)
+        fig = Figure(figsize=(5.0 * n_pan, 5.2), dpi=130)
+        FigureCanvasAgg(fig)
+        axes = [fig.add_subplot(1, n_pan, i + 1) for i in range(n_pan)]
+        interval = ZScaleInterval()
+        has_warn = bool(warnings_list)
+
+        for ax, (label, p, arr) in zip(axes, panels):
+            ny, nx = arr.shape
+            fin = arr[np.isfinite(arr)]
+            fill_val = float(np.median(fin)) if fin.size > 0 else 0.0
+            clean = np.nan_to_num(arr, nan=fill_val, posinf=fill_val, neginf=fill_val)
+            try:
+                vmin, vmax = interval.get_limits(clean)
+            except Exception:
+                vmin, vmax = float(np.percentile(clean, 5)), float(np.percentile(clean, 95))
+            if not (np.isfinite(vmin) and np.isfinite(vmax)) or vmax <= vmin:
+                vmin, vmax = fill_val - 1.0, fill_val + 1.0
+
+            ax.imshow(clean, origin="lower", cmap="gray", vmin=vmin, vmax=vmax)
+            if b > 0:
+                ax.axhline(b - 0.5, color="red", ls="--", lw=1.4)
+            if t > 0:
+                ax.axhline(ny - t - 0.5, color="red", ls="--", lw=1.4)
+            if l > 0:
+                ax.axvline(l - 0.5, color="red", ls="--", lw=1.4)
+            if r > 0:
+                ax.axvline(nx - r - 0.5, color="red", ls="--", lw=1.4)
+
+            if b or l or t or r:
+                shape_txt = f"{ny}x{nx} -> {ny - b - t}x{nx - l - r}"
+            else:
+                shape_txt = f"{ny}x{nx}"
+            warn_tag = " [CAP-REJ]" if has_warn else ""
+            ax.set_title(
+                f"{label}: {p.name}\n({shape_txt}) T={t} R={r} B={b} L={l} [{source}]{warn_tag}",
+                fontsize=8.5,
+            )
+            ax.set_xlabel("X (px)", fontsize=8)
+            ax.set_ylabel("Y (px)", fontsize=8)
+
+        fig.tight_layout()
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(dest), dpi=130)
+        return dest
+    except Exception as exc:
+        print(f"[WARN] Could not save Stage 1 trim diagnostic plot: {exc}")
+        return None
