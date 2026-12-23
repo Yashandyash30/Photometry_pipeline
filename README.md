@@ -178,14 +178,23 @@ Each run writes under `<work_dir>` without cluttering the current working direct
 <work_dir>/
 ├── frames_manifest.yaml                  # Auto-classified frame list (mixed_night layout)
 ├── shared_bias/                          # Shape-matched MasterBias reused across filters
-├── autophot_direct/                      # Staged AutoPhOT (5b) inputs (or autophot_subtract/)
-├── autophot_direct_REDUCED/              # AutoPhOT LightCurve_Output.csv, plots, and *_autophot_report.md
+├── 05_photometry/
+│   └── photometry_summary.csv            # Consolidated 19-col Stage 5a (DAOPHOT) CSV across filters (mode/coord-gated)
+├── autophot_direct/                      # Staged AutoPhOT (5b) inputs + autophot_run.log (or autophot_subtract/)
+├── autophot_direct_REDUCED/              # Stage 5b outputs (or autophot_subtract_REDUCED/)
+│   ├── LightCurve_Output.csv
+│   ├── photometry_summary.csv            # Consolidated 19-col Stage 5b (AutoPhOT) CSV (mode/coord-gated)
+│   ├── autophot_run.log
+│   ├── <stem>_autophot_pipeline.log
+│   ├── <stem>_autophot_summary.json
+│   ├── <stem>_autophot_report.md
+│   └── <stem>/                           # Per-image AutoPhOT plots, Calib_<stem>.csv, and internal logs
 └── <filter>/
     ├── run_config.yaml                   # Effective per-filter config
-    ├── 01_preproc/                       # MasterBias, MasterFlat, NormMasterFlat, BPM, fb_*.fits
+    ├── 01_preproc/                       # stage1_trim_check.png + bias/, flats/, science/ (t*.fits when trimmed, Master*, BPM, fb_*.fits)
     ├── 02_cosmic_ray/                    # cfb_*.fits
     ├── 03_stack/                         # <target>_<filter>_stack.fits
-    ├── 04_astrometry/                    # <target>_<filter>_wcs.fits + finding chart PNG/PDF
+    ├── 04_astrometry/                    # <target>_<filter>_wcs.fits, finding chart PNG/PDF, solver_tmp/
     ├── 05_photometry/
     │   └── <science_mode>/               # grb | unresolved_galaxy | resolved_galaxy
     │       ├── run_config.yaml           # Mode-specific config snapshot
@@ -199,6 +208,8 @@ Each run writes under `<work_dir>` without cluttering the current working direct
     │           └── photometry/           # Target PSF residual, radial profile, PSF map, finding chart PNGs
     └── logs/                             # Timestamped pipeline and per-stage logs
 ```
+
+Note: `photometry_summary.csv` is written when `science_mode` is `grb` or `unresolved_galaxy`, or whenever target coordinates are supplied (upserted by `(GRBname, Filter, UTC(DATE-OBS))`). In standalone Stage 5a notebook runs without a `run_config.yaml`, it falls back to `<PLOTS_DIR>/photometry_summary.csv`.
 
 ---
 
