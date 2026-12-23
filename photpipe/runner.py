@@ -799,6 +799,8 @@ def prepare_and_run_autophot(
                 target_dec=dec_deg,
                 subtract_requested=sub_val,
                 mode=sci_m,
+                run_cfg=run_cfg,
+                instrument_cfg=inst_cfg,
             )
         except Exception as _rep_exc:
             print(f"[WARNING] AutoPhOT audit report generation failed: {_rep_exc}")

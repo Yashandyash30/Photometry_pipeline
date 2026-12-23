@@ -242,6 +242,51 @@ STAGE5_SUMMARY_CSV_COLUMNS: tuple[str, ...] = (
 )
 
 
+_CSV_EXPORT_MODES = frozenset({"grb", "transient", "star", "point_source", "unresolved_galaxy"})
+
+
+def should_export_photometry_summary(
+    config: Mapping[str, Any] | None = None,
+    *,
+    science_mode: str | None = None,
+    target_ra: Any = None,
+    target_dec: Any = None,
+    target_xy: tuple[Any, Any] | None = None,
+) -> bool:
+    """Return True when the consolidated 19-column `photometry_summary.csv` should be exported.
+
+    Eligible when ANY of:
+      - `science_mode` is GRB / transient / point-source or `unresolved_galaxy`, OR
+      - valid target coordinates are present (RA/Dec in args or `config['target']`, or finite `(x, y)`).
+    Returns False only for non-point/resolved-galaxy/field-only modes with no target coordinates.
+    """
+    cfg = config if isinstance(config, Mapping) else {}
+    mode_val = str(science_mode if science_mode is not None else (cfg.get("science_mode") or "")).strip().lower()
+    if mode_val in _CSV_EXPORT_MODES:
+        return True
+
+    tgt = cfg.get("target") if isinstance(cfg.get("target"), Mapping) else {}
+    ra = target_ra if target_ra is not None else tgt.get("ra")
+    dec = target_dec if target_dec is not None else tgt.get("dec")
+    if ra is not None and dec is not None:
+        ra_s, dec_s = str(ra).strip(), str(dec).strip()
+        if ra_s and dec_s and ra_s.lower() not in ("none", "nan") and dec_s.lower() not in ("none", "nan"):
+            return True
+
+    xy = target_xy
+    if xy is None and tgt.get("x") is not None and tgt.get("y") is not None:
+        xy = (tgt.get("x"), tgt.get("y"))
+    if xy is not None and len(xy) == 2:
+        try:
+            x_f, y_f = float(xy[0]), float(xy[1])
+            if math.isfinite(x_f) and math.isfinite(y_f):
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    return False
+
+
 def normalize_date_obs_iso(raw_val: Any) -> str:
     """Normalize FITS DATE-OBS strings (including quoted DOT `2017-11-21\"T\"19:01:32.627`) into ISO UTC."""
     if raw_val is None:
@@ -687,6 +732,8 @@ def audit_autophot_reduced_dir(
     mode: str = "grb",
     out_dir: str | Path | None = None,
     pixel_scale: float = 0.4,
+    run_cfg: Mapping[str, Any] | None = None,
+    instrument_cfg: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse AutoPhOT LightCurve_Output.csv / out.csv, run reliability audit, and write JSON + MD reports."""
     import csv
@@ -807,6 +854,120 @@ def audit_autophot_reduced_dir(
                 target_dec=target_dec,
                 subtract_requested=subtract_requested,
             )
+
+            summary_csv_path: str | None = None
+            if should_export_photometry_summary(
+                run_cfg, science_mode=mode, target_ra=target_ra, target_dec=target_dec
+            ):
+                fits_cand = None
+                raw_fp = str(row.get("filename_path") or "").strip()
+                if raw_fp and Path(raw_fp).is_file():
+                    fits_cand = Path(raw_fp)
+                elif (rdir / stem / f"{stem}.fits").is_file():
+                    fits_cand = rdir / stem / f"{stem}.fits"
+
+                hdr_ap = None
+                sky_mean_ap: float | None = None
+                sky_std_ap: float | None = None
+                n_pix_ap: int | None = None
+                n_frames_ap = 1
+                if fits_cand is not None:
+                    try:
+                        import warnings as _w
+                        import numpy as _np
+                        from astropy.io import fits as _fits
+                        from astropy.stats import sigma_clipped_stats as _scs
+
+                        with _w.catch_warnings():
+                            _w.simplefilter("ignore")
+                            with _fits.open(str(fits_cand), ignore_missing_end=True) as hdul:
+                                hdr_ap = hdul[0].header.copy()
+                                for _c in hdr_ap.cards:
+                                    try:
+                                        _c.verify("silentfix")
+                                    except Exception:
+                                        pass
+                                if hdul[0].data is not None:
+                                    arr_ap = _np.squeeze(hdul[0].data).astype(float)
+                                    n_pix_ap = int(arr_ap.size)
+                                    m_s, _, s_s = _scs(arr_ap, sigma=3.0, maxiters=10)
+                                    sky_mean_ap = float(m_s)
+                                    sky_std_ap = float(s_s)
+                        for _nk in ("NCOMBINE", "NFRAMES", "NSUM"):
+                            if _nk in hdr_ap and hdr_ap[_nk] is not None:
+                                try:
+                                    _nv = int(float(hdr_ap[_nk]))
+                                    if _nv >= 1:
+                                        n_frames_ap = _nv
+                                        break
+                                except (TypeError, ValueError):
+                                    pass
+                        if n_frames_ap == 1 and hdr_ap is not None:
+                            _imcmb = sum(1 for _k in hdr_ap.keys() if str(_k).upper().startswith("IMCMB"))
+                            if _imcmb >= 1:
+                                n_frames_ap = _imcmb
+                    except Exception:
+                        pass
+
+                if hdr_ap is None:
+                    from astropy.io import fits as _fits
+                    hdr_ap = _fits.Header()
+                if not hdr_ap.get("DATE-OBS") and row.get("date"):
+                    hdr_ap["DATE-OBS"] = str(row.get("date")).strip()
+                if not hdr_ap.get("EXPTIME") and row.get("exposure_time"):
+                    try:
+                        _exv = float(row.get("exposure_time"))
+                        if math.isfinite(_exv) and _exv > 0:
+                            hdr_ap["EXPTIME"] = _exv
+                    except (TypeError, ValueError):
+                        pass
+
+                # Convert between 3-sigma and 5-sigma if AutoPhOT emitted only one level
+                dm_35 = 2.5 * math.log10(5.0 / 3.0)
+                ul3_v = ul3 if math.isfinite(ul3) else None
+                ul5_v = ul5 if math.isfinite(ul5) else None
+                if ul3_v is not None and ul5_v is None:
+                    ul5_v = ul3_v - dm_35
+                elif ul5_v is not None and ul3_v is None:
+                    ul3_v = ul5_v + dm_35
+
+                lmag_err_v = _num("limiting_mag_err")
+                emp_sites_f = _num("empirical_n_sites")
+                emp_sites_i = int(emp_sites_f) if math.isfinite(emp_sites_f) and emp_sites_f >= 2 else None
+                ul_err_v: float | None = (
+                    float(lmag_err_v) if (math.isfinite(lmag_err_v) and lmag_err_v > 0) else None
+                )
+
+                csv_row = build_stage5_csv_row(
+                    grb_name=target_name,
+                    header=hdr_ap,
+                    filter_band=band,
+                    n_frames=n_frames_ap,
+                    detected=is_det,
+                    mag=cal_mag if math.isfinite(cal_mag) else None,
+                    mag_err=cal_mag_err if math.isfinite(cal_mag_err) else None,
+                    ul_3sig=ul3_v,
+                    ul_3sig_err=ul_err_v,
+                    ul_5sig=ul5_v,
+                    ul_5sig_err=ul_err_v,
+                    fwhm_px=fwhm_px if math.isfinite(fwhm_px) else None,
+                    sky_mean=sky_mean_ap,
+                    sky_std=sky_std_ap,
+                    zp=zp_v if math.isfinite(zp_v) else None,
+                    zp_err=zp_e if math.isfinite(zp_e) else None,
+                    instrument_cfg=instrument_cfg,
+                    n_sky_sites=emp_sites_i,
+                    n_sky_pix=n_pix_ap,
+                )
+                csv_dest = dest_dir / "photometry_summary.csv"
+                upsert_photometry_summary_csv(csv_dest, csv_row)
+                summary_csv_path = str(csv_dest)
+            else:
+                print(
+                    f"[Stage 5b] Skipping photometry_summary.csv export "
+                    f"(mode='{mode}', no target coordinates)."
+                )
+
             rows.append({
                 "stem": stem,
                 "filter": band,
@@ -814,6 +975,7 @@ def audit_autophot_reduced_dir(
                 "summary_json": str(sum_json),
                 "report_md": str(rep_md),
                 "pipeline_log": str(pipe_log),
+                "summary_csv": summary_csv_path,
             })
 
     return rows

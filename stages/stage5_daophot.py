@@ -6453,53 +6453,68 @@ def finalize_photometric_results(
     except Exception as _je:
         print(f"  ⚠️ Could not write JSON summary: {_je}")
 
-    # Export / upsert consolidated 19-column Stage 5 photometry_summary.csv
+    # Export / upsert consolidated 19-column Stage 5 photometry_summary.csv (mode/coord gated)
     try:
         from photpipe.report import build_stage5_csv_row as _pp_build_csv_row
+        from photpipe.report import should_export_photometry_summary as _pp_should_export_csv
         from photpipe.report import upsert_photometry_summary_csv as _pp_upsert_csv
 
-        _sky_mean_csv, _, _sky_std_csv = sigma_clipped_stats(clean_fits_data, sigma=3.0, maxiters=10)
-        _det_csv = resolve_detector_params(header)
-        _n_frames_csv = int(_det_csv.get('n_combine', 1))
-        _ul3_csv = _vpsf_result.get('ul_3sig_cal', np.nan) if isinstance(_vpsf_result, dict) else np.nan
-        _ul5_csv = _vpsf_result.get('ul_5sig_cal', np.nan) if isinstance(_vpsf_result, dict) else np.nan
-        if (not np.isfinite(_ul3_csv)) and isinstance(positions_summary, dict):
-            _pi = (positions_summary.get('initial') or {}).get('phot') or {}
-            _ul3_csv = _pi.get('ul_3sig_cal', _pi.get('ul_cal', np.nan))
-            _ul5_csv = _pi.get('ul_5sig_cal', np.nan)
-        _n_sites_csv = _vpsf_result.get('n_sky_sites_used') if isinstance(_vpsf_result, dict) else None
-        if isinstance(_vpsf_result, dict) and _vpsf_result.get('ul_used_analytical_fallback'):
-            _n_sites_csv = None
-
-        _csv_row = _pp_build_csv_row(
-            grb_name=target_name,
-            header=header,
-            filter_band=filter_band,
-            n_frames=_n_frames_csv,
-            detected=bool(final_output_dict['detected']),
-            mag=final_output_dict['cal_mag'],
-            mag_err=final_output_dict['cal_mag_err'],
-            ul_3sig=_ul3_csv if np.isfinite(_ul3_csv) else None,
-            ul_3sig_err=None,
-            ul_5sig=_ul5_csv if np.isfinite(_ul5_csv) else None,
-            ul_5sig_err=None,
-            fwhm_px=fwhm,
-            sky_mean=float(_sky_mean_csv),
-            sky_std=float(_sky_std_csv),
-            zp=zp,
-            zp_err=zp_err,
-            instrument_cfg=_INSTRUMENT_CFG,
-            n_sky_sites=_n_sites_csv,
-            n_sky_pix=int(clean_fits_data.size),
-        )
-        if _CTX is not None and _CTX.get('dirs'):
-            _run_root_csv = Path(_CTX['dirs']['root']).parent
-            _summary_csv_path = _run_root_csv / '05_photometry' / 'photometry_summary.csv'
+        _rcfg_csv = _CTX.get('run_cfg') if (_CTX is not None and isinstance(_CTX, dict)) else None
+        _xy_csv = (init_x, init_y) if (init_x is not None and init_y is not None and np.isfinite(init_x) and np.isfinite(init_y)) else None
+        if not _pp_should_export_csv(
+            _rcfg_csv,
+            science_mode=_sci_mode_cur,
+            target_ra=init_ra,
+            target_dec=init_dec,
+            target_xy=_xy_csv,
+        ):
+            print(
+                f"  [Stage 5a] Skipping photometry_summary.csv export "
+                f"(mode='{_sci_mode_cur}', no target coordinates)."
+            )
         else:
-            _summary_csv_path = Path(PLOTS_DIR) / 'photometry_summary.csv'
-        _pp_upsert_csv(_summary_csv_path, _csv_row)
-        _artifacts_map['photometry_summary_csv'] = str(_summary_csv_path)
-        print(f"  [Output] 19-col CSV summary → {_summary_csv_path}")
+            _sky_mean_csv, _, _sky_std_csv = sigma_clipped_stats(clean_fits_data, sigma=3.0, maxiters=10)
+            _det_csv = resolve_detector_params(header)
+            _n_frames_csv = int(_det_csv.get('n_combine', 1))
+            _ul3_csv = _vpsf_result.get('ul_3sig_cal', np.nan) if isinstance(_vpsf_result, dict) else np.nan
+            _ul5_csv = _vpsf_result.get('ul_5sig_cal', np.nan) if isinstance(_vpsf_result, dict) else np.nan
+            if (not np.isfinite(_ul3_csv)) and isinstance(positions_summary, dict):
+                _pi = (positions_summary.get('initial') or {}).get('phot') or {}
+                _ul3_csv = _pi.get('ul_3sig_cal', _pi.get('ul_cal', np.nan))
+                _ul5_csv = _pi.get('ul_5sig_cal', np.nan)
+            _n_sites_csv = _vpsf_result.get('n_sky_sites_used') if isinstance(_vpsf_result, dict) else None
+            if isinstance(_vpsf_result, dict) and _vpsf_result.get('ul_used_analytical_fallback'):
+                _n_sites_csv = None
+
+            _csv_row = _pp_build_csv_row(
+                grb_name=target_name,
+                header=header,
+                filter_band=filter_band,
+                n_frames=_n_frames_csv,
+                detected=bool(final_output_dict['detected']),
+                mag=final_output_dict['cal_mag'],
+                mag_err=final_output_dict['cal_mag_err'],
+                ul_3sig=_ul3_csv if np.isfinite(_ul3_csv) else None,
+                ul_3sig_err=None,
+                ul_5sig=_ul5_csv if np.isfinite(_ul5_csv) else None,
+                ul_5sig_err=None,
+                fwhm_px=fwhm,
+                sky_mean=float(_sky_mean_csv),
+                sky_std=float(_sky_std_csv),
+                zp=zp,
+                zp_err=zp_err,
+                instrument_cfg=_INSTRUMENT_CFG,
+                n_sky_sites=_n_sites_csv,
+                n_sky_pix=int(clean_fits_data.size),
+            )
+            if _CTX is not None and _CTX.get('dirs'):
+                _run_root_csv = Path(_CTX['dirs']['root']).parent
+                _summary_csv_path = _run_root_csv / '05_photometry' / 'photometry_summary.csv'
+            else:
+                _summary_csv_path = Path(PLOTS_DIR) / 'photometry_summary.csv'
+            _pp_upsert_csv(_summary_csv_path, _csv_row)
+            _artifacts_map['photometry_summary_csv'] = str(_summary_csv_path)
+            print(f"  [Output] 19-col CSV summary → {_summary_csv_path}")
     except Exception as _csve:
         print(f"  ⚠️ Could not export 19-col photometry_summary.csv: {_csve}")
 

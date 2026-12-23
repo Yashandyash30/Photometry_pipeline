@@ -326,6 +326,128 @@ class TestStage5SummaryCsvExport(unittest.TestCase):
             self.assertEqual(r1["Gain(header)"], "")
             self.assertEqual(r1["ReadN(header)"], "")
 
+    def test_stage1_trim_diagnostic_plot_headless(self):
+        rng = np.random.default_rng(19)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sci = _write_2d_fits(t / "sci.fits", rng.normal(500.0, 3.0, size=(200, 200)))
+            flt = _write_2d_fits(t / "flat.fits", rng.normal(25000.0, 100.0, size=(200, 200)))
+            bias = _write_2d_fits(t / "bias.fits", rng.normal(480.0, 2.0, size=(200, 200)))
+
+            # 3-frame non-zero trim
+            p3 = trim_mod.save_trim_diagnostic_plot(
+                t / "p3.png", science_file=sci, flat_file=flt, bias_file=bias,
+                trim_bottom=20, trim_left=0, trim_top=0, trim_right=16, source="science_overscan",
+            )
+            self.assertIsNotNone(p3)
+            self.assertTrue(p3.is_file() and p3.stat().st_size > 1000)
+
+            # 1-frame science-only zero trim & disabled trim
+            p1 = trim_mod.save_trim_diagnostic_plot(
+                t / "p1.png", science_file=sci,
+                trim_bottom=0, trim_left=0, trim_top=0, trim_right=0, source="none",
+            )
+            self.assertIsNotNone(p1)
+            self.assertTrue(p1.is_file() and p1.stat().st_size > 1000)
+
+            p_dis = trim_mod.save_trim_diagnostic_plot(
+                t / "p_dis.png", science_file=sci, source="disabled",
+                warnings_list=["Auto-trim rejected oversized bottom edge"],
+            )
+            self.assertIsNotNone(p_dis)
+            self.assertTrue(p_dis.is_file() and p_dis.stat().st_size > 1000)
+
+    def test_csv_mode_and_coordinate_gating(self):
+        self.assertTrue(rep_mod.should_export_photometry_summary(science_mode="grb"))
+        self.assertTrue(rep_mod.should_export_photometry_summary(science_mode="unresolved_galaxy"))
+        self.assertTrue(rep_mod.should_export_photometry_summary(science_mode="resolved_galaxy", target_ra=248.7, target_dec=26.5))
+        self.assertTrue(rep_mod.should_export_photometry_summary(science_mode="resolved_galaxy", target_xy=(120.5, 240.0)))
+        self.assertTrue(rep_mod.should_export_photometry_summary({"science_mode": "resolved_galaxy", "target": {"ra": "16:34:59", "dec": "+26:34:57"}}))
+        self.assertFalse(rep_mod.should_export_photometry_summary(science_mode="resolved_galaxy"))
+        self.assertFalse(rep_mod.should_export_photometry_summary({"science_mode": "resolved_galaxy", "target": {"ra": None, "dec": None}}))
+
+    def test_stage5b_autophot_19_column_csv_export_and_upsert(self):
+        rng = np.random.default_rng(23)
+        expected_cols = list(rep_mod.STAGE5_SUMMARY_CSV_COLUMNS)
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "autophot_direct_REDUCED"
+            s_r = rdir / "GRB_R_wcs"
+            s_i = rdir / "GRB_I_wcs"
+            s_r.mkdir(parents=True)
+            s_i.mkdir(parents=True)
+
+            # Synthetic stacked FITS for R (3-frame average with Stage-3 effective GAIN/RDNOISE)
+            hdr_r = fits.Header()
+            hdr_r["DATE-OBS"] = '2017-11-21"T"19:01:32.627'
+            hdr_r["EXPTIME"] = 300.0
+            hdr_r["NCOMBINE"] = 3
+            hdr_r["COMBINE"] = "average"
+            hdr_r["GAIN"] = (15.0, "Effective gain (e-/ADU)")
+            hdr_r["RDNOISE"] = (5.7735, "Effective read noise (e-)")
+            fits.PrimaryHDU(data=rng.normal(500.0, 3.0, size=(64, 64)).astype(np.float32), header=hdr_r).writeto(
+                str(s_r / "GRB_R_wcs.fits"), overwrite=True
+            )
+
+            # Synthetic single-frame FITS for I (no GAIN/RDNOISE headers)
+            hdr_i = fits.Header()
+            hdr_i["DATE-OBS"] = "2017-11-21 19:20:00.000"
+            hdr_i["EXPTIME"] = 180.0
+            fits.PrimaryHDU(data=rng.normal(600.0, 4.0, size=(64, 64)).astype(np.float32), header=hdr_i).writeto(
+                str(s_i / "GRB_I_wcs.fits"), overwrite=True
+            )
+
+            # AutoPhOT LightCurve_Output.csv: R detected (only 3-sigma UL provided), I non-detection
+            (rdir / "LightCurve_Output.csv").write_text(
+                "filename,filename_path,date,filter,is_detection,preformsubtractioned,"
+                "fwhm_psf,snr_psf,mag_psf,mag_psf_err,limiting_mag_3s2n,limiting_mag_5s2n,limiting_mag_err,"
+                "empirical_n_sites,zp_psf,zp_psf_err,zp_psf_nsrc\n"
+                f"GRB_R_wcs,{s_r / 'GRB_R_wcs.fits'},2017-11-21 19:01:32,R,True,False,"
+                "4.20,15.0,21.35,0.07,22.80,NaN,0.055,60,26.10,0.025,40\n"
+                f"GRB_I_wcs,{s_i / 'GRB_I_wcs.fits'},2017-11-21 19:20:00,I,False,False,"
+                "3.90,1.2,22.50,0.50,22.10,21.55,NaN,50,25.80,0.030,35\n",
+                encoding="utf-8",
+            )
+
+            # Run twice to verify upsert deduplication
+            res1 = rep_mod.audit_autophot_reduced_dir(
+                rdir, target_name="GRB171017A", target_ra=248.74, target_dec=26.58, mode="grb"
+            )
+            res2 = rep_mod.audit_autophot_reduced_dir(
+                rdir, target_name="GRB171017A", target_ra=248.74, target_dec=26.58, mode="grb"
+            )
+            self.assertEqual(len(res1), 2)
+            self.assertEqual(len(res2), 2)
+            csv_p = rdir / "photometry_summary.csv"
+            self.assertTrue(csv_p.is_file())
+
+            with csv_p.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(reader.fieldnames, expected_cols)
+                rows = list(reader)
+
+            self.assertEqual(len(rows), 2)
+            rr, ri = rows[0], rows[1]
+            self.assertEqual(rr["UTC(DATE-OBS)"], "2017-11-21T19:01:32.627")
+            self.assertEqual(rr["exposure(single frame)"], "300.000")
+            self.assertEqual(rr["Frames (no)"], "3")
+            self.assertEqual(rr["detection"], "Yes")
+            self.assertEqual(rr["mag"], "21.3500")
+            self.assertAlmostEqual(float(rr["Gain(header)"]), 5.0, places=2)
+            self.assertAlmostEqual(float(rr["ReadN(header)"]), 10.0, places=2)
+            self.assertAlmostEqual(float(rr["3sigma"]), 22.80, places=3)
+            self.assertAlmostEqual(float(rr["5sigma"]), 22.80 - 2.5 * math.log10(5.0 / 3.0), places=3)
+            self.assertAlmostEqual(float(rr["3sigma_err"]), 0.055, places=4)
+            self.assertAlmostEqual(float(rr["fwhm"]), 4.20, places=2)
+            self.assertAlmostEqual(float(rr["skymean"]), 500.0, delta=2.0)
+
+            self.assertEqual(ri["detection"], "No")
+            self.assertEqual(ri["mag"], "")
+            self.assertEqual(ri["mag_err"], "")
+            self.assertEqual(ri["Gain(header)"], "")
+            self.assertEqual(ri["ReadN(header)"], "")
+            self.assertGreater(float(ri["3sigma_err"]), 0.03)
+            self.assertGreater(float(ri["5sigma_err"]), 0.03)
+
 
 if __name__ == "__main__":
     unittest.main()
