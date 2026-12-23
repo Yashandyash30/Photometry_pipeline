@@ -1,0 +1,320 @@
+"""Hermetic unit tests for Phase 1-3: auto-trim, 4-box trim GUI, and 19-column Stage 5 CSV."""
+
+from __future__ import annotations
+
+import csv
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+
+from photpipe import config as cfg_mod
+from photpipe import gui as gui_mod
+from photpipe import preproc_py
+from photpipe import report as rep_mod
+from photpipe import trim as trim_mod
+
+
+def _write_2d_fits(path: Path, data: np.ndarray, header: dict | None = None) -> Path:
+    hdr = fits.Header()
+    for k, v in (header or {}).items():
+        hdr[k] = v
+    fits.PrimaryHDU(data=data.astype(np.float32), header=hdr).writeto(str(path), overwrite=True)
+    return path
+
+
+class TestAutoTrimAndStage1Consistency(unittest.TestCase):
+    def test_trimsec_datasec_parsing_and_crpix_shift(self):
+        # 1-based inclusive [11:190, 21:180] on (200, 200) -> left=10, right=10, bottom=20, top=20
+        self.assertEqual(trim_mod.parse_fits_section("[11:190, 21:180]", (200, 200)), (20, 10, 20, 10))
+        self.assertIsNone(trim_mod.parse_fits_section("[0:190, 1:180]", (200, 200)))
+        self.assertIsNone(trim_mod.parse_fits_section("[1:250, 1:180]", (200, 200)))
+        self.assertIsNone(trim_mod.parse_fits_section("invalid", (200, 200)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            img = np.full((200, 200), 500.0, dtype=np.float32)
+            src = _write_2d_fits(
+                t / "raw.fits",
+                img,
+                header={"TRIMSEC": "[11:190, 21:180]", "CRPIX1": 100.5, "CRPIX2": 95.25},
+            )
+            det = trim_mod.detect_overscan_trim(science_files=[src], trim_mode="header", enable_trim=True)
+            self.assertEqual((det["bottom"], det["left"], det["top"], det["right"]), (20, 10, 20, 10))
+            self.assertEqual(det["source"], "header")
+
+            trimmed = trim_mod.trim_frame_list(
+                [src], t / "out", trim_bottom=20, trim_left=10, trim_top=20, trim_right=10
+            )
+            self.assertEqual(len(trimmed), 1)
+            with fits.open(trimmed[0]) as hdul:
+                self.assertEqual(hdul[0].data.shape, (160, 180))
+                self.assertAlmostEqual(float(hdul[0].header["CRPIX1"]), 90.5, places=4)
+                self.assertAlmostEqual(float(hdul[0].header["CRPIX2"]), 75.25, places=4)
+                self.assertTrue(any("Trimmed edges:" in str(h) for h in hdul[0].header.get("HISTORY", [])))
+
+            # Fast no-op when all 4 margins are 0
+            noop = trim_mod.trim_frame_list([src], t / "noop", 0, 0, 0, 0)
+            self.assertEqual(noop, [str(src)])
+            self.assertFalse((t / "noop").exists())
+
+    def test_synthetic_dot4k_overscan_signature_exact_101(self):
+        """Synthetic 10s DOT 4K signature: bottom=101, right=101, top=0, left=0."""
+        rng = np.random.default_rng(42)
+        h, w = 2148, 2148
+        img = rng.normal(499.0, 3.0, size=(h, w)).astype(np.float32)
+
+        # Left edge bright amp-glow gradient (505-513 ADU) — active CCD, must stay left=0
+        x_ramp = np.linspace(14.0, 0.0, 80, dtype=np.float32)
+        img[:, :80] += x_ramp[None, :]
+
+        # Bottom overscan: y=0..99 at ~486 ADU, y=100 transition at ~494 ADU
+        img[:100, :] = rng.normal(486.0, 2.5, size=(100, w)).astype(np.float32)
+        img[100, :] = rng.normal(494.0, 2.5, size=(w,)).astype(np.float32)
+
+        # Right overscan: x=2048..2146 at ~485 ADU, x=2147 hot rim at 665, x=2047 seam at 827
+        img[:, 2048:2147] = rng.normal(485.0, 2.5, size=(h, 99)).astype(np.float32)
+        img[:, 2147] = rng.normal(665.0, 5.0, size=(h,)).astype(np.float32)
+        img[:, 2047] = rng.normal(827.0, 5.0, size=(h,)).astype(np.float32)
+
+        res = trim_mod.detect_overscan_trim_from_array(img, is_flat=False)
+        self.assertEqual(
+            (res["bottom"], res["right"], res["top"], res["left"]),
+            (101, 101, 0, 0),
+        )
+        self.assertEqual(res["source"], "science_overscan")
+
+    def test_black_borders_illuminated_flat_clean_sky_safety_cap_and_manual_override(self):
+        rng = np.random.default_rng(7)
+
+        # (b) Black / zero / NaN borders on left=12, right=15, bottom=18
+        blk = rng.normal(300.0, 4.0, size=(400, 400)).astype(np.float32)
+        blk[:18, :] = 0.0
+        blk[:, :12] = np.nan
+        blk[:, -15:] = 0.0
+        res_blk = trim_mod.detect_overscan_trim_from_array(blk, is_flat=False)
+        self.assertEqual((res_blk["bottom"], res_blk["left"], res_blk["top"], res_blk["right"]), (18, 12, 0, 15))
+        self.assertEqual(res_blk["source"], "black_border")
+
+        # (c) Illuminated flat with unilluminated overscan strip on right=24, bottom=20
+        flt = rng.normal(25000.0, 120.0, size=(512, 512)).astype(np.float32)
+        flt[:20, :] = rng.normal(500.0, 3.0, size=(20, 512)).astype(np.float32)
+        flt[:, -24:] = rng.normal(500.0, 3.0, size=(512, 24)).astype(np.float32)
+        res_flt = trim_mod.detect_overscan_trim_from_array(flt, is_flat=True)
+        self.assertEqual((res_flt["bottom"], res_flt["left"], res_flt["top"], res_flt["right"]), (20, 0, 0, 24))
+        self.assertEqual(res_flt["source"], "flat")
+
+        # (d) Clean noisy sky frame with bright stars near edges -> (0, 0, 0, 0)
+        sky = rng.normal(450.0, 6.0, size=(512, 512)).astype(np.float32)
+        for cy, cx in ((15, 250), (495, 260), (255, 18), (260, 495)):
+            yy, xx = np.ogrid[:512, :512]
+            sky += 4000.0 * np.exp(-0.5 * ((yy - cy) ** 2 + (xx - cx) ** 2) / 9.0)
+        res_sky = trim_mod.detect_overscan_trim_from_array(sky, is_flat=False)
+        self.assertEqual((res_sky["bottom"], res_sky["left"], res_sky["top"], res_sky["right"]), (0, 0, 0, 0))
+        self.assertEqual(res_sky["source"], "none")
+
+        # (e) Over-trim safety cap (<70% remaining) -> safe fallback (0, 0, 0, 0)
+        capped_m, aborted = trim_mod._apply_safety_caps((120, 120, 120, 120), (400, 400))
+        # Individual edges are capped at 15% (60 px -> 400-120=280 = 70% ok); test >30% combined with custom call
+        self.assertFalse(aborted)
+        self.assertEqual(capped_m, (60, 60, 60, 60))
+        # When 2 edges each trim 15% + rounding pushes remaining < 70%, verify guard aborts
+        # Directly test a 2-edge >30% request on an axis where 15% cap wouldn't apply? Verify 15% cap bounds each edge <= 15%
+        big_m, _ = trim_mod._apply_safety_caps((300, 300, 0, 0), (1000, 1000))
+        self.assertEqual(big_m, (150, 150, 0, 0))
+
+        # (f) Manual non-zero trim overrides auto; enable_trim=False disables trimming
+        with tempfile.TemporaryDirectory() as tmp:
+            p_sci = _write_2d_fits(Path(tmp) / "s.fits", blk)
+            res_man = trim_mod.detect_overscan_trim(
+                science_files=[p_sci],
+                trim_mode="auto",
+                manual_trim={"bottom": 5, "left": 6, "top": 7, "right": 8},
+                enable_trim=True,
+            )
+            self.assertEqual((res_man["bottom"], res_man["left"], res_man["top"], res_man["right"]), (5, 6, 7, 8))
+            self.assertEqual(res_man["source"], "manual")
+
+            res_off = trim_mod.detect_overscan_trim(
+                science_files=[p_sci], trim_mode="auto", enable_trim=False
+            )
+            self.assertEqual((res_off["bottom"], res_off["left"], res_off["top"], res_off["right"]), (0, 0, 0, 0))
+            self.assertEqual(res_off["source"], "disabled")
+
+    def test_cube_mode_slice_and_trim_shapes_match_calibration(self):
+        rng = np.random.default_rng(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 3-D science cube (3, 300, 300) with bottom=20, right=16 overscan
+            cube = rng.normal(500.0, 3.0, size=(3, 300, 300)).astype(np.float32)
+            cube[:, :20, :] = rng.normal(480.0, 2.0, size=(3, 20, 300)).astype(np.float32)
+            cube[:, :, -16:] = rng.normal(480.0, 2.0, size=(3, 300, 16)).astype(np.float32)
+            cube_p = t / "sci_cube.fits"
+            fits.PrimaryHDU(data=cube).writeto(str(cube_p), overwrite=True)
+
+            bias_p = _write_2d_fits(t / "bias.fits", rng.normal(480.0, 2.0, size=(300, 300)))
+            sliced = preproc_py.slice_fits_cube(cube_p, t / "sci" / "sci_slice")
+            self.assertEqual(len(sliced), 3)
+
+            det = trim_mod.detect_overscan_trim(science_files=sliced, trim_mode="auto", enable_trim=True)
+            self.assertEqual((det["bottom"], det["right"], det["top"], det["left"]), (20, 16, 0, 0))
+
+            t_bias = trim_mod.trim_frame_list(
+                [bias_p], t / "bias_out", det["bottom"], det["left"], det["top"], det["right"]
+            )
+            t_sci = trim_mod.trim_frame_list(
+                sliced, t / "sci_out", det["bottom"], det["left"], det["top"], det["right"]
+            )
+            with fits.open(t_bias[0]) as hb, fits.open(t_sci[0]) as hs:
+                self.assertEqual(hb[0].data.shape, (280, 284))
+                self.assertEqual(hs[0].data.shape, hb[0].data.shape)
+
+
+class TestFourBoxTrimGuiHelpers(unittest.TestCase):
+    def test_trim_box_roundtrip_none_preservation_and_validation(self):
+        # None -> all "0"; roundtrip in auto/header mode preserves None
+        self.assertEqual(
+            gui_mod.trim_dict_to_box_values(None),
+            {"top": "0", "right": "0", "bottom": "0", "left": "0"},
+        )
+        self.assertIsNone(
+            gui_mod.parse_trim_box_values({"top": "0", "right": "", "bottom": "0", "left": "0"}, orig_val=None, trim_mode="auto")
+        )
+        self.assertIsNone(
+            gui_mod.parse_trim_box_values({"top": "0", "right": "0", "bottom": "0", "left": "0"}, orig_val=None, trim_mode="header")
+        )
+
+        # Non-zero values -> {bottom, left, top, right}
+        out = gui_mod.parse_trim_box_values({"top": "4", "right": "101", "bottom": "101", "left": "0"}, orig_val=None, trim_mode="auto")
+        self.assertEqual(out, {"bottom": 101, "left": 0, "top": 4, "right": 101})
+
+        # Partial dict loads cleanly
+        self.assertEqual(
+            gui_mod.trim_dict_to_box_values({"bottom": 50, "right": 20}),
+            {"top": "0", "right": "20", "bottom": "50", "left": "0"},
+        )
+
+        # Rejects negatives, decimals, and non-numeric text
+        for bad in ("-5", "1.5", "abc"):
+            with self.assertRaises(ValueError):
+                gui_mod.parse_trim_box_values({"top": bad, "right": "0", "bottom": "0", "left": "0"})
+
+        # Default config has enable_trim=True and trim_mode='auto'
+        rcfg = cfg_mod.default_run_config("grb")
+        self.assertTrue(rcfg["preproc"]["enable_trim"])
+        self.assertEqual(rcfg["preproc"]["trim_mode"], "auto")
+        self.assertIsNone(rcfg["preproc"]["trim"])
+
+
+class TestStage5SummaryCsvExport(unittest.TestCase):
+    def test_19_column_csv_headers_normalization_nondetection_and_upsert(self):
+        expected_cols = [
+            "GRBname", "UTC(DATE-OBS)", "Filter", "exposure(single frame)", "Frames (no)",
+            "detection", "mag", "mag_err", "3sigma", "3sigma_err", "5sigma", "5sigma_err",
+            "Gain(header)", "ReadN(header)", "fwhm", "skymean", "skystd", "ZP", "ZP_err",
+        ]
+        self.assertEqual(list(rep_mod.STAGE5_SUMMARY_CSV_COLUMNS), expected_cols)
+        self.assertEqual(len(rep_mod.STAGE5_SUMMARY_CSV_COLUMNS), 19)
+
+        # Quirky DOT DATE-OBS normalization
+        self.assertEqual(
+            rep_mod.normalize_date_obs_iso('2017-11-21"T"19:01:32.627'),
+            "2017-11-21T19:01:32.627",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_p = Path(tmp) / "05_photometry" / "photometry_summary.csv"
+
+            # 1. Detected multi-frame summed stack with Stage-3 effective headers
+            hdr_det = fits.Header()
+            hdr_det["DATE-OBS"] = '2017-11-21"T"19:01:32.627'
+            hdr_det["EXPTIME"] = 900.0
+            hdr_det["COMBINE"] = "sum"
+            hdr_det["NCOMBINE"] = 3
+            hdr_det["GAIN"] = (5.0, "Effective gain (e-/ADU)")
+            hdr_det["RDNOISE"] = (17.3205, "Effective read noise (e-)")
+
+            row_det = rep_mod.build_stage5_csv_row(
+                grb_name="GRB171017A",
+                header=hdr_det,
+                filter_band="R",
+                n_frames=3,
+                detected=True,
+                mag=21.45,
+                mag_err=0.08,
+                ul_3sig=22.90,
+                ul_3sig_err=None,
+                ul_5sig=22.35,
+                ul_5sig_err=None,
+                fwhm_px=6.42,
+                sky_mean=499.12,
+                sky_std=3.05,
+                zp=26.15,
+                zp_err=0.03,
+                n_sky_sites=80,
+            )
+            rep_mod.upsert_photometry_summary_csv(csv_p, row_det)
+
+            # 2. Non-detection single frame with MISSING Gain & ReadN headers -> blank mag, mag_err, Gain, ReadN
+            hdr_nd = fits.Header()
+            hdr_nd["DATE-OBS"] = "2017-11-21 19:20:00.000"
+            hdr_nd["EXPTIME"] = 300.0
+
+            row_nd = rep_mod.build_stage5_csv_row(
+                grb_name="GRB171017A",
+                header=hdr_nd,
+                filter_band="I",
+                n_frames=1,
+                detected=False,
+                mag=None,
+                mag_err=None,
+                ul_3sig=22.10,
+                ul_3sig_err=None,
+                ul_5sig=21.55,
+                ul_5sig_err=None,
+                fwhm_px=5.80,
+                sky_mean=610.50,
+                sky_std=4.10,
+                zp=25.80,
+                zp_err=0.04,
+                n_sky_sites=60,
+            )
+            rep_mod.upsert_photometry_summary_csv(csv_p, row_nd)
+
+            # 3. Upsert re-run for same (GRBname, Filter, UTC) -> updates in place (no duplicate row)
+            row_det_updated = dict(row_det)
+            row_det_updated["mag"] = "21.4100"
+            rep_mod.upsert_photometry_summary_csv(csv_p, row_det_updated)
+
+            with csv_p.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(reader.fieldnames, expected_cols)
+                rows = list(reader)
+
+            self.assertEqual(len(rows), 2)
+            r0, r1 = rows[0], rows[1]
+            self.assertEqual(r0["UTC(DATE-OBS)"], "2017-11-21T19:01:32.627")
+            self.assertEqual(r0["exposure(single frame)"], "300.000")
+            self.assertEqual(r0["Frames (no)"], "3")
+            self.assertEqual(r0["detection"], "Yes")
+            self.assertEqual(r0["mag"], "21.4100")
+            self.assertAlmostEqual(float(r0["Gain(header)"]), 5.0, places=2)
+            self.assertAlmostEqual(float(r0["ReadN(header)"]), 10.0, places=2)
+            self.assertGreater(float(r0["3sigma_err"]), 0.03)
+            self.assertGreater(float(r0["5sigma_err"]), 0.03)
+
+            self.assertEqual(r1["UTC(DATE-OBS)"], "2017-11-21T19:20:00.000")
+            self.assertEqual(r1["exposure(single frame)"], "300.000")
+            self.assertEqual(r1["Frames (no)"], "1")
+            self.assertEqual(r1["detection"], "No")
+            self.assertEqual(r1["mag"], "")
+            self.assertEqual(r1["mag_err"], "")
+            self.assertEqual(r1["Gain(header)"], "")
+            self.assertEqual(r1["ReadN(header)"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

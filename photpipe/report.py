@@ -219,6 +219,267 @@ def _parse_bool_flag(val: Any) -> bool:
     return s in ("true", "1", "yes", "y", "t")
 
 
+STAGE5_SUMMARY_CSV_COLUMNS: tuple[str, ...] = (
+    "GRBname",
+    "UTC(DATE-OBS)",
+    "Filter",
+    "exposure(single frame)",
+    "Frames (no)",
+    "detection",
+    "mag",
+    "mag_err",
+    "3sigma",
+    "3sigma_err",
+    "5sigma",
+    "5sigma_err",
+    "Gain(header)",
+    "ReadN(header)",
+    "fwhm",
+    "skymean",
+    "skystd",
+    "ZP",
+    "ZP_err",
+)
+
+
+def normalize_date_obs_iso(raw_val: Any) -> str:
+    """Normalize FITS DATE-OBS strings (including quoted DOT `2017-11-21\"T\"19:01:32.627`) into ISO UTC."""
+    if raw_val is None:
+        return ""
+    s = str(raw_val).strip()
+    if not s or s.upper() in ("UNKNOWN", "NONE", "N/A"):
+        return ""
+    s = s.replace('"T"', "T").replace("'T'", "T").strip().strip('"').strip("'")
+    if len(s) >= 19 and s[4] == "-" and s[7] == "-" and s[10] == " ":
+        s = s[:10] + "T" + s[11:]
+    return s
+
+
+def compute_limiting_mag_err(
+    zp_err: float | None,
+    n_sky_sites: int | None = None,
+    n_sky_pix: int | None = None,
+) -> float | None:
+    """Propagate limiting-magnitude uncertainty from ZP_err and sky-sigma sampling uncertainty.
+
+    Formula:
+        sigma_lim = sqrt(ZP_err^2 + ((2.5 / ln(10)) * (delta_sigma / sigma))^2)
+    where:
+      - Empirical blank-sky MAD over N_sites >= 2: delta_sigma/sigma = 1.2533 / sqrt(2*(N_sites - 1))
+      - Analytical sky std over N_sky_pix >= 10:   delta_sigma/sigma = 1.0 / sqrt(2*(N_sky_pix - 1))
+    """
+    k_mag = 2.5 / math.log(10.0)
+    if n_sky_sites is not None and int(n_sky_sites) >= 2:
+        rel_sig = 1.2533141373 / math.sqrt(2.0 * (int(n_sky_sites) - 1))
+    else:
+        npix = max(10, int(n_sky_pix)) if n_sky_pix is not None else 1000
+        rel_sig = 1.0 / math.sqrt(2.0 * (npix - 1))
+    sig_bkg_mag = k_mag * rel_sig
+    zp_e = float(zp_err) if (zp_err is not None and math.isfinite(float(zp_err))) else 0.0
+    return float(math.hypot(zp_e, sig_bkg_mag))
+
+
+def extract_raw_header_gain_rdnoise(
+    header: Mapping[str, Any] | None,
+    instrument_cfg: Mapping[str, Any] | None = None,
+    n_combine: int = 1,
+) -> tuple[float | None, float | None]:
+    """Read raw single-frame Gain and ReadN from FITS header via instrument header_map (None if absent)."""
+    if header is None:
+        return None, None
+    from photpipe.config import DEFAULT_HEADER_MAP
+
+    hmap = (instrument_cfg or {}).get("header_map") or DEFAULT_HEADER_MAP
+    gain_keys = hmap.get("gain") or ["GAIN", "EGAIN", "CCDGAIN"]
+    rn_keys = hmap.get("rdnoise") or ["RDNOISE", "READNOI", "READNOISE", "RON"]
+
+    raw_g: float | None = None
+    g_key_found: str | None = None
+    for k in gain_keys:
+        if k in header and header[k] is not None:
+            try:
+                v = float(header[k])
+                if math.isfinite(v) and v > 0:
+                    raw_g = v
+                    g_key_found = k
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    raw_rn: float | None = None
+    rn_key_found: str | None = None
+    for k in rn_keys:
+        if k in header and header[k] is not None:
+            try:
+                v = float(header[k])
+                if math.isfinite(v) and v >= 0:
+                    raw_rn = v
+                    rn_key_found = k
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    # If Stage 3 stamped effective GAIN/RDNOISE on a combined stack, invert back to single-frame raw values
+    comb = str(header.get("COMBINE") or "").strip().lower()
+    if int(n_combine) > 1 and comb in ("average", "mean", "sum", "median"):
+        g_cmt = str(header.comments[g_key_found]).lower() if (g_key_found and hasattr(header, "comments")) else ""
+        rn_cmt = str(header.comments[rn_key_found]).lower() if (rn_key_found and hasattr(header, "comments")) else ""
+        n_eff = (2.0 / 3.0) * float(n_combine) if comb == "median" else float(n_combine)
+        if raw_g is not None and "effective" in g_cmt and comb in ("average", "mean", "median"):
+            raw_g = raw_g / n_eff
+        if raw_rn is not None and "effective" in rn_cmt:
+            if comb in ("average", "mean", "median"):
+                raw_rn = raw_rn * math.sqrt(n_eff)
+            elif comb == "sum":
+                raw_rn = raw_rn / math.sqrt(float(n_combine))
+
+    return raw_g, raw_rn
+
+
+def derive_single_frame_exptime(
+    header: Mapping[str, Any] | None,
+    n_combine: int = 1,
+    instrument_cfg: Mapping[str, Any] | None = None,
+) -> float | None:
+    """Derive single-frame exposure time (s) from FITS header (dividing by N only on summed stacks)."""
+    if header is None:
+        return None
+    from photpipe.config import DEFAULT_HEADER_MAP
+
+    hmap = (instrument_cfg or {}).get("header_map") or DEFAULT_HEADER_MAP
+    exp_keys = hmap.get("exptime") or ["EXPTIME", "EXPOSURE"]
+    exp_val: float | None = None
+    for k in exp_keys:
+        if k in header and header[k] is not None:
+            try:
+                v = float(header[k])
+                if math.isfinite(v) and v > 0:
+                    exp_val = v
+                    break
+            except (TypeError, ValueError):
+                pass
+    if exp_val is None:
+        return None
+    comb = str(header.get("COMBINE") or "").strip().lower()
+    if comb == "sum" and int(n_combine) > 1:
+        return exp_val / float(n_combine)
+    return exp_val
+
+
+def build_stage5_csv_row(
+    *,
+    grb_name: str | None,
+    header: Mapping[str, Any] | None,
+    filter_band: str,
+    n_frames: int,
+    detected: bool,
+    mag: float | None,
+    mag_err: float | None,
+    ul_3sig: float | None,
+    ul_3sig_err: float | None,
+    ul_5sig: float | None,
+    ul_5sig_err: float | None,
+    fwhm_px: float | None,
+    sky_mean: float | None,
+    sky_std: float | None,
+    zp: float | None,
+    zp_err: float | None,
+    instrument_cfg: Mapping[str, Any] | None = None,
+    n_sky_sites: int | None = None,
+    n_sky_pix: int | None = None,
+) -> dict[str, str]:
+    """Build a formatted 19-column Stage 5 photometry summary row."""
+    def _fmt(v: float | None, fmt: str = ".4f") -> str:
+        if v is None:
+            return ""
+        try:
+            fv = float(v)
+            return format(fv, fmt) if math.isfinite(fv) else ""
+        except (TypeError, ValueError):
+            return ""
+
+    name = str(grb_name or "").strip()
+    if not name and header is not None:
+        name = str(header.get("OBJECT") or header.get("OBJNAME") or "").strip()
+
+    raw_date = None
+    if header is not None:
+        raw_date = header.get("DATE-OBS") or header.get("DATE")
+    utc_iso = normalize_date_obs_iso(raw_date)
+
+    n_f = max(1, int(n_frames))
+    single_exp = derive_single_frame_exptime(header, n_combine=n_f, instrument_cfg=instrument_cfg)
+    raw_g, raw_rn = extract_raw_header_gain_rdnoise(header, instrument_cfg=instrument_cfg, n_combine=n_f)
+
+    e3 = ul_3sig_err
+    if e3 is None and ul_3sig is not None and math.isfinite(float(ul_3sig)):
+        e3 = compute_limiting_mag_err(zp_err, n_sky_sites=n_sky_sites, n_sky_pix=n_sky_pix)
+    e5 = ul_5sig_err
+    if e5 is None and ul_5sig is not None and math.isfinite(float(ul_5sig)):
+        e5 = compute_limiting_mag_err(zp_err, n_sky_sites=n_sky_sites, n_sky_pix=n_sky_pix)
+
+    is_det = bool(detected) and mag is not None and math.isfinite(float(mag))
+    return {
+        "GRBname": name,
+        "UTC(DATE-OBS)": utc_iso,
+        "Filter": str(filter_band).strip(),
+        "exposure(single frame)": _fmt(single_exp, ".3f"),
+        "Frames (no)": str(n_f),
+        "detection": "Yes" if is_det else "No",
+        "mag": _fmt(mag, ".4f") if is_det else "",
+        "mag_err": _fmt(mag_err, ".4f") if is_det else "",
+        "3sigma": _fmt(ul_3sig, ".4f"),
+        "3sigma_err": _fmt(e3, ".4f") if (ul_3sig is not None and math.isfinite(float(ul_3sig))) else "",
+        "5sigma": _fmt(ul_5sig, ".4f"),
+        "5sigma_err": _fmt(e5, ".4f") if (ul_5sig is not None and math.isfinite(float(ul_5sig))) else "",
+        "Gain(header)": _fmt(raw_g, ".4f"),
+        "ReadN(header)": _fmt(raw_rn, ".4f"),
+        "fwhm": _fmt(fwhm_px, ".3f"),
+        "skymean": _fmt(sky_mean, ".3f"),
+        "skystd": _fmt(sky_std, ".3f"),
+        "ZP": _fmt(zp, ".4f"),
+        "ZP_err": _fmt(zp_err, ".4f"),
+    }
+
+
+def upsert_photometry_summary_csv(
+    csv_path: str | Path,
+    row: Mapping[str, Any],
+) -> Path:
+    """Create or upsert a row in the consolidated 19-column Stage 5 `photometry_summary.csv`.
+
+    Upsert key: `(GRBname, Filter, UTC(DATE-OBS))`.
+    """
+    import csv
+
+    out = Path(csv_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    new_row = {col: str(row.get(col, "")) for col in STAGE5_SUMMARY_CSV_COLUMNS}
+    key = (new_row["GRBname"], new_row["Filter"], new_row["UTC(DATE-OBS)"])
+
+    existing: list[dict[str, str]] = []
+    if out.is_file():
+        with out.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for r in reader:
+                existing.append({col: str(r.get(col, "")) for col in STAGE5_SUMMARY_CSV_COLUMNS})
+
+    replaced = False
+    for idx, r in enumerate(existing):
+        if (r["GRBname"], r["Filter"], r["UTC(DATE-OBS)"]) == key:
+            existing[idx] = new_row
+            replaced = True
+            break
+    if not replaced:
+        existing.append(new_row)
+
+    with out.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(STAGE5_SUMMARY_CSV_COLUMNS))
+        writer.writeheader()
+        writer.writerows(existing)
+    return out
+
+
 def _parse_autophot_calib_csv(
     calib_csv: Path,
     band: str,
