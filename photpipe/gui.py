@@ -970,7 +970,8 @@ _PREPHOT_TABS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Stage 1 & 2 (Bias/Flat)",
         (
-            "preproc.backend", "preproc.enable_trim", "preproc.trim", "preproc.apply_illum_flatten",
+            "preproc.backend", "preproc.enable_trim", "preproc.trim_mode", "preproc.trim",
+            "preproc.apply_illum_flatten",
             "preproc.illum_box_size", "preproc.auto_detect_donuts", "preproc.donut_sigma_thresh",
             "preproc.enable_donut_mask", "preproc.interactive_donuts", "preproc.donut_mask_circles",
             "preproc.enable_superflat", "preproc.use_superflat_for_science",
@@ -1080,6 +1081,7 @@ _CHOICE_OPTIONS: dict[str, tuple[str, ...]] = {
     "instrument.detector_params_mode": ("auto", "fits_header", "manual"),
     "preproc.science_input_mode": ("unstacked", "cube"),
     "preproc.backend": ("auto", "python", "pyraf"),
+    "preproc.trim_mode": ("auto", "header", "manual"),
     "preproc.bias_combine": ("average", "median", "sum"),
     "preproc.bias_reject": ("minmax", "sigclip", "avsigclip"),
     "preproc.flat_combine": ("median", "average", "sum"),
@@ -1265,6 +1267,51 @@ def _get_dotted_value(cfg: Mapping[str, Any], key: str, default: Any = None) -> 
             return default
         cur = cur[part]
     return cur
+
+
+def trim_dict_to_box_values(trim_val: Any) -> dict[str, str]:
+    """Convert `preproc.trim` (None or partial dict) into string values for Top/Right/Bottom/Left boxes."""
+    src = trim_val if isinstance(trim_val, Mapping) else {}
+    out: dict[str, str] = {}
+    for side in ("top", "right", "bottom", "left"):
+        v = src.get(side)
+        out[side] = "0" if v is None else str(int(v))
+    return out
+
+
+def parse_trim_box_values(
+    box_raw: Mapping[str, Any],
+    orig_val: Any = None,
+    trim_mode: str = "auto",
+) -> dict[str, int] | None:
+    """Validate and serialize 4-box Top/Right/Bottom/Left inputs into `{bottom, left, top, right}` or `None`."""
+    parsed: dict[str, int] = {}
+    for side in ("top", "right", "bottom", "left"):
+        raw = box_raw.get(side, "")
+        s = "" if raw is None else str(raw).strip()
+        if s == "":
+            parsed[side] = 0
+            continue
+        if not s.isdigit():
+            raise ValueError(
+                f"Trim margin '{side.title()}' must be a non-negative integer (got {raw!r})."
+            )
+        val = int(s)
+        if val < 0:
+            raise ValueError(
+                f"Trim margin '{side.title()}' must be a non-negative integer (got {raw!r})."
+            )
+        parsed[side] = val
+
+    mode_l = str(trim_mode or "auto").strip().lower()
+    if all(v == 0 for v in parsed.values()) and orig_val is None and mode_l in ("auto", "header"):
+        return None
+    return {
+        "bottom": parsed["bottom"],
+        "left": parsed["left"],
+        "top": parsed["top"],
+        "right": parsed["right"],
+    }
 
 
 def _parse_widget_value(raw_str: str, current_val: Any, key: str = "") -> Any:
@@ -1616,7 +1663,7 @@ def review_run_config_gui(
 
     try:
         import tkinter as tk
-        from tkinter import filedialog, simpledialog, ttk
+        from tkinter import filedialog, messagebox, simpledialog, ttk
     except Exception:
         return _review_run_config_headless(working, band, phase, resolved_image, cfg_path, header_info)
 
@@ -1662,13 +1709,28 @@ def review_run_config_gui(
         elif lines:
             status_var.set("\n".join(lines[:2]))
 
-    def _sync_vars_to_cfg() -> None:
+    def _sync_vars_to_cfg(strict: bool = False) -> None:
+        # Sync trim_mode first so preproc.trim serializer sees the active mode
+        if "preproc.trim_mode" in var_map:
+            tm_var, tm_orig = var_map["preproc.trim_mode"]
+            set_dotted_config_key(working, "preproc.trim_mode", _parse_widget_value(str(tm_var.get()), tm_orig, key="preproc.trim_mode"))
         for k, (tk_var, orig_val) in var_map.items():
-            raw = tk_var.get()
-            if isinstance(tk_var, tk.BooleanVar):
-                set_dotted_config_key(working, k, bool(raw))
+            if k == "preproc.trim_mode":
+                continue
+            if k == "preproc.trim" and isinstance(tk_var, dict):
+                cur_tm = str(_get_dotted_value(working, "preproc.trim_mode", "auto") or "auto")
+                box_raw = {side: sv.get() for side, sv in tk_var.items()}
+                try:
+                    val_trim = parse_trim_box_values(box_raw, orig_val=orig_val, trim_mode=cur_tm)
+                except ValueError:
+                    if strict:
+                        raise
+                    continue
+                set_dotted_config_key(working, k, val_trim)
+            elif isinstance(tk_var, tk.BooleanVar):
+                set_dotted_config_key(working, k, bool(tk_var.get()))
             else:
-                set_dotted_config_key(working, k, _parse_widget_value(str(raw), orig_val, key=k))
+                set_dotted_config_key(working, k, _parse_widget_value(str(tk_var.get()), orig_val, key=k))
 
     def _update_det_bar(*_args: Any) -> None:
         _sync_vars_to_cfg()
@@ -1706,29 +1768,48 @@ def review_run_config_gui(
             lbl.grid(row=row_idx, column=0, sticky="w", padx=(2, 8), pady=3)
             HoverToolTip(lbl, tip_text, on_hover=_set_status)
 
-            if isinstance(cur_val, bool):
-                v: Any = tk.BooleanVar(value=cur_val)
-                widget: Any = ttk.Checkbutton(inner, variable=v, text=key)
-            elif key in _CHOICE_OPTIONS:
-                v = tk.StringVar(value="" if cur_val is None else str(cur_val))
-                widget = ttk.Combobox(inner, textvariable=v, values=list(_CHOICE_OPTIONS[key]), width=38)
+            if key == "preproc.trim":
+                init_boxes = trim_dict_to_box_values(cur_val)
+                box_frame = ttk.Frame(inner)
+                box_vars: dict[str, Any] = {}
+                HoverToolTip(box_frame, tip_text, on_hover=_set_status)
+                for side_lbl, side_key in (("Top", "top"), ("Right", "right"), ("Bottom", "bottom"), ("Left", "left")):
+                    slbl = ttk.Label(box_frame, text=f"{side_lbl}:")
+                    slbl.pack(side="left", padx=(0, 3))
+                    HoverToolTip(slbl, tip_text, on_hover=_set_status)
+                    sv = tk.StringVar(value=init_boxes[side_key])
+                    sv.trace_add("write", _update_det_bar)
+                    ent = ttk.Entry(box_frame, textvariable=sv, width=6)
+                    ent.pack(side="left", padx=(0, 10))
+                    ent.bind("<FocusIn>", lambda _e, t=tip_text: _set_status(t), add="+")
+                    HoverToolTip(ent, tip_text, on_hover=_set_status)
+                    box_vars[side_key] = sv
+                var_map[key] = (box_vars, cur_val)
+                box_frame.grid(row=row_idx, column=1, sticky="w", padx=(0, 6), pady=3)
             else:
-                v = tk.StringVar(value="" if cur_val is None else str(cur_val))
-                widget = ttk.Entry(inner, textvariable=v, width=40)
+                if isinstance(cur_val, bool):
+                    v: Any = tk.BooleanVar(value=cur_val)
+                    widget: Any = ttk.Checkbutton(inner, variable=v, text=key)
+                elif key in _CHOICE_OPTIONS:
+                    v = tk.StringVar(value="" if cur_val is None else str(cur_val))
+                    widget = ttk.Combobox(inner, textvariable=v, values=list(_CHOICE_OPTIONS[key]), width=38)
+                else:
+                    v = tk.StringVar(value="" if cur_val is None else str(cur_val))
+                    widget = ttk.Entry(inner, textvariable=v, width=40)
 
-            var_map[key] = (v, cur_val)
-            v.trace_add("write", _update_det_bar)
-            widget.grid(row=row_idx, column=1, sticky="ew", padx=(0, 6), pady=3)
-            widget.bind("<FocusIn>", lambda _e, t=tip_text: _set_status(t), add="+")
-            HoverToolTip(widget, tip_text, on_hover=_set_status)
+                var_map[key] = (v, cur_val)
+                v.trace_add("write", _update_det_bar)
+                widget.grid(row=row_idx, column=1, sticky="ew", padx=(0, 6), pady=3)
+                widget.bind("<FocusIn>", lambda _e, t=tip_text: _set_status(t), add="+")
+                HoverToolTip(widget, tip_text, on_hover=_set_status)
 
-            if key in ("photometry.input_image", "autophot.template", "plate_solve.astrometry_ref_image"):
-                def _browse(tk_v: Any = v, k_name: str = key) -> None:
-                    p = filedialog.askopenfilename(title=f"Select {k_name}")
-                    if p:
-                        tk_v.set(p)
-                btn = ttk.Button(inner, text="Browse...", command=_browse, width=10)
-                btn.grid(row=row_idx, column=2, sticky="w", pady=3)
+                if key in ("photometry.input_image", "autophot.template", "plate_solve.astrometry_ref_image"):
+                    def _browse(tk_v: Any = v, k_name: str = key) -> None:
+                        p = filedialog.askopenfilename(title=f"Select {k_name}")
+                        if p:
+                            tk_v.set(p)
+                    btn = ttk.Button(inner, text="Browse...", command=_browse, width=10)
+                    btn.grid(row=row_idx, column=2, sticky="w", pady=3)
 
         inner.columnconfigure(1, weight=1)
 
@@ -1786,7 +1867,11 @@ def review_run_config_gui(
         set_dotted_config_key(working, dk, parsed)
         if dk in var_map:
             tk_v, _ = var_map[dk]
-            if isinstance(tk_v, tk.BooleanVar):
+            if dk == "preproc.trim" and isinstance(tk_v, dict):
+                bvals = trim_dict_to_box_values(parsed)
+                for side_k, sv in tk_v.items():
+                    sv.set(bvals[side_k])
+            elif isinstance(tk_v, tk.BooleanVar):
                 tk_v.set(bool(parsed))
             else:
                 tk_v.set("" if parsed is None else str(parsed))
@@ -1806,7 +1891,12 @@ def review_run_config_gui(
     btn_bar.pack(fill="x")
 
     def _finish(act: str) -> None:
-        _sync_vars_to_cfg()
+        if act != "cancel":
+            try:
+                _sync_vars_to_cfg(strict=True)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Configuration", str(exc), parent=root)
+                return
         action_holder["action"] = act
         root.destroy()
 
