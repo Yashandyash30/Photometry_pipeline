@@ -101,7 +101,8 @@ GAIN               = 5.0           # e⁻/ADU — detector gain
 # PART B — OPTIONAL FEATURES (Set True to enable, False to skip)
 # ==============================================================
 
-ENABLE_TRIM               = False  # Cell 3  : permanent edge/overscan trimming
+ENABLE_TRIM               = True   # Cell 3  : permanent edge/overscan trimming
+TRIM_MODE                 = 'auto' # 'auto' | 'header' | 'manual'
 APPLY_ILLUM_FLATTEN       = True   # Cell 10 : 2D sky-gradient & vignetting flattening
 ENABLE_DONUT_MASK         = False  # Cell 9  : mask manual DONUT_MASK_CIRCLES in BPM
 INTERACTIVE_DONUTS        = False  # Cell 9  : interactive Matplotlib donut picker (semi-auto)
@@ -196,11 +197,12 @@ if _CTX is not None:
     CUBE_PATTERN       = str(_pcfg.get('cube_pattern') or _sci_pat).format(filter=FILTER_BAND)
 
     ENABLE_TRIM               = bool(_pcfg.get('enable_trim', ENABLE_TRIM))
+    TRIM_MODE                 = str(_pcfg.get('trim_mode', TRIM_MODE) or 'auto').strip().lower()
     _trim_cfg                 = _pcfg.get('trim') or (_icfg.get('mode_config') or {}).get('trim') or {}
-    TRIM_BOTTOM               = int(_trim_cfg.get('bottom', TRIM_BOTTOM))
-    TRIM_LEFT                 = int(_trim_cfg.get('left', TRIM_LEFT))
-    TRIM_TOP                  = int(_trim_cfg.get('top', TRIM_TOP))
-    TRIM_RIGHT                = int(_trim_cfg.get('right', TRIM_RIGHT))
+    TRIM_BOTTOM               = int(_trim_cfg.get('bottom', TRIM_BOTTOM) or 0)
+    TRIM_LEFT                 = int(_trim_cfg.get('left', TRIM_LEFT) or 0)
+    TRIM_TOP                  = int(_trim_cfg.get('top', TRIM_TOP) or 0)
+    TRIM_RIGHT                = int(_trim_cfg.get('right', TRIM_RIGHT) or 0)
 
     APPLY_ILLUM_FLATTEN       = bool(_pcfg.get('apply_illum_flatten', APPLY_ILLUM_FLATTEN))
     ILLUM_BOX_SIZE            = int(_pcfg.get('illum_box_size', ILLUM_BOX_SIZE))
@@ -418,80 +420,32 @@ ACTIVE_SCIENCE_FILES = list(RAW_SCIENCE_FILES)
 
 # %%
 # =====================================================================
-# 3. Permanent Edge Trimming (Pre-Alignment)
+# 3. Permanent Edge Trimming (Pre-Alignment, Auto/Header/Manual)
 # =====================================================================
 import os
 import glob
 import numpy as np
 from astropy.io import fits
+from photpipe.trim import (
+    detect_overscan_trim,
+    trim_frame_list as _pp_trim_frame_list,
+    _open_fits_2d,
+)
 
 def trim_frame_list(files, out_dir, trim_bottom=0, trim_left=0, trim_top=0, trim_right=0, out_prefix="t"):
-    """Asymmetrically trim a list of FITS frames and return the list of trimmed paths."""
+    """Asymmetrically trim a list of 2-D FITS frames (updating CRPIX1/CRPIX2); no-op when all 0."""
     if not files:
         return []
-
-    os.makedirs(out_dir, exist_ok=True)
-    trimmed_paths = []
-    print(f"✂️ Trimming {len(files)} file(s) -> {out_dir} [B:{trim_bottom}, L:{trim_left}, T:{trim_top}, R:{trim_right}]")
-
-    for file_path in files:
-        base_name = os.path.basename(file_path)
-        out_path = os.path.join(out_dir, f"{out_prefix}{base_name}")
-
-        with fits.open(file_path) as hdul:
-            data = np.squeeze(hdul[0].data).astype(np.float64)
-            header = hdul[0].header.copy()
-
-            y_start = trim_bottom
-            y_end = data.shape[0] - trim_top if trim_top > 0 else None
-            x_start = trim_left
-            x_end = data.shape[1] - trim_right if trim_right > 0 else None
-
-            trimmed_data = data[y_start:y_end, x_start:x_end]
-
-            header['NAXIS1'] = trimmed_data.shape[1]
-            header['NAXIS2'] = trimmed_data.shape[0]
-
-            if 'CRPIX1' in header and x_start > 0:
-                header['CRPIX1'] = float(header['CRPIX1']) - x_start
-            if 'CRPIX2' in header and y_start > 0:
-                header['CRPIX2'] = float(header['CRPIX2']) - y_start
-
-            header['HISTORY'] = f"Trimmed edges: bottom={trim_bottom}, left={trim_left}, top={trim_top}, right={trim_right}"
-            fits.writeto(out_path, trimmed_data.astype(np.float32), header, overwrite=True, output_verify='silentfix')
-
-        trimmed_paths.append(out_path)
-        print(f"  [Trimmed] {base_name}  ->  {os.path.basename(out_path)}  shape={trimmed_data.shape}")
-
-    return trimmed_paths
-
-if ENABLE_TRIM:
-    # Trim bias, flats, and unstacked science consistently so shapes match in ccdproc
-    ACTIVE_BIAS_FILES = trim_frame_list(
-        RAW_BIAS_FILES, DIR_BIAS, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX
+    if int(trim_bottom) == 0 and int(trim_left) == 0 and int(trim_top) == 0 and int(trim_right) == 0:
+        return list(files)
+    print(f"✂️ Trimming {len(files)} file(s) -> {out_dir} [T:{trim_top}, R:{trim_right}, B:{trim_bottom}, L:{trim_left}]")
+    return _pp_trim_frame_list(
+        files, out_dir,
+        trim_bottom=trim_bottom, trim_left=trim_left, trim_top=trim_top, trim_right=trim_right,
+        out_prefix=out_prefix,
     )
-    ACTIVE_FLAT_FILES = trim_frame_list(
-        RAW_FLAT_FILES, DIR_FLATS, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX
-    )
-    if SCIENCE_INPUT_MODE == 'unstacked':
-        ACTIVE_SCIENCE_FILES = trim_frame_list(
-            RAW_SCIENCE_FILES, DIR_SCIENCE, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX
-        )
-    print("\n✅ Trimming complete! Downstream bias/flat/science steps will use trimmed frames.")
-else:
-    print("ℹ️  ENABLE_TRIM = False — edge trimming step skipped.")
 
-
-# %% [markdown]
-# ##  Cell 4 — (Optional) Unpack 3-D FITS Cubes with `imslice`
-# > **Skipped automatically** when `SCIENCE_INPUT_MODE = 'unstacked'`.
-
-# %%
-# This cell only runs when SCIENCE_INPUT_MODE == 'cube'.
-# Sliced frames are written directly into DIR_SCIENCE so that
-# subsequent cells always look in the same place regardless of mode.
-
-# Auto-detect 3-D FITS cubes (NAXIS == 3, NAXIS3 > 1) even when SCIENCE_INPUT_MODE == 'unstacked'
+# Detect 3-D science cubes early so Cell 3 never tries to 2-D-trim an unpacked cube
 _AUTO_CUBE_FILES = []
 if SCIENCE_INPUT_MODE == 'unstacked' and RAW_SCIENCE_FILES:
     for _sf in RAW_SCIENCE_FILES:
@@ -507,6 +461,77 @@ if SCIENCE_INPUT_MODE == 'unstacked' and RAW_SCIENCE_FILES:
             "automatically switching to imslice unpacking!"
         )
         SCIENCE_INPUT_MODE = 'cube'
+
+_TRIM_RESOLVED = False
+_TRIM_SOURCE = 'disabled'
+_MANUAL_TRIM_DICT = {
+    'bottom': int(TRIM_BOTTOM),
+    'left': int(TRIM_LEFT),
+    'top': int(TRIM_TOP),
+    'right': int(TRIM_RIGHT),
+}
+
+def _resolve_and_apply_trim(bias_list, flat_list, sci_2d_list):
+    """Resolve common (T, R, B, L) trim margins and apply consistently across 2-D frames."""
+    global TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, _TRIM_RESOLVED, _TRIM_SOURCE
+    res = detect_overscan_trim(
+        flat_files=flat_list,
+        science_files=sci_2d_list,
+        trim_mode=TRIM_MODE,
+        manual_trim=_MANUAL_TRIM_DICT,
+        enable_trim=ENABLE_TRIM,
+    )
+    TRIM_BOTTOM = int(res['bottom'])
+    TRIM_LEFT = int(res['left'])
+    TRIM_TOP = int(res['top'])
+    TRIM_RIGHT = int(res['right'])
+    _TRIM_SOURCE = str(res.get('source', 'none'))
+    _TRIM_RESOLVED = True
+
+    if res.get('safety_aborted'):
+        print("⚠️  Auto-trim safety cap triggered (<70% frame remaining); falling back to (T=0, R=0, B=0, L=0).")
+    print(
+        f"[Trim] Resolved margins: top={TRIM_TOP}, right={TRIM_RIGHT}, bottom={TRIM_BOTTOM}, left={TRIM_LEFT} "
+        f"(mode={TRIM_MODE}, source={_TRIM_SOURCE})"
+    )
+    if TRIM_BOTTOM == 0 and TRIM_LEFT == 0 and TRIM_TOP == 0 and TRIM_RIGHT == 0:
+        print("ℹ️  Resolved trim margins are all 0 — skipping redundant trim writes.")
+        return list(bias_list), list(flat_list), list(sci_2d_list)
+
+    # Verify matching 2-D shapes across bias/flat/science before applying common tuple
+    shapes = set()
+    for _p in (list(bias_list[:1]) + list(flat_list[:1]) + list(sci_2d_list[:1])):
+        _ld = _open_fits_2d(_p)
+        if _ld is not None:
+            shapes.add(_ld[0].shape)
+    if len(shapes) > 1:
+        print(f"⚠️  Mismatched 2-D frame shapes across bias/flat/science ({sorted(shapes)}); skipping trim.")
+        return list(bias_list), list(flat_list), list(sci_2d_list)
+
+    b_out = trim_frame_list(bias_list, DIR_BIAS, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX)
+    f_out = trim_frame_list(flat_list, DIR_FLATS, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX)
+    s_out = trim_frame_list(sci_2d_list, DIR_SCIENCE, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX)
+    print("\n✅ Trimming complete! Downstream bias/flat/science steps will use trimmed frames.")
+    return b_out, f_out, s_out
+
+if ENABLE_TRIM and SCIENCE_INPUT_MODE == 'unstacked':
+    ACTIVE_BIAS_FILES, ACTIVE_FLAT_FILES, ACTIVE_SCIENCE_FILES = _resolve_and_apply_trim(
+        RAW_BIAS_FILES, RAW_FLAT_FILES, RAW_SCIENCE_FILES
+    )
+elif not ENABLE_TRIM:
+    print("ℹ️  ENABLE_TRIM = False — edge trimming step skipped.")
+else:
+    print("ℹ️  Cube mode detected — trim margins will be resolved and applied after Cell 4 cube unpacking.")
+
+
+# %% [markdown]
+# ##  Cell 4 — (Optional) Unpack 3-D FITS Cubes with `imslice`
+# > **Skipped automatically** when `SCIENCE_INPUT_MODE = 'unstacked'`.
+
+# %%
+# This cell only runs when SCIENCE_INPUT_MODE == 'cube'.
+# Sliced frames are written directly into DIR_SCIENCE so that
+# subsequent cells always look in the same place regardless of mode.
 
 if SCIENCE_INPUT_MODE == 'cube':
     cube_files = _AUTO_CUBE_FILES if _AUTO_CUBE_FILES else find_files(CUBE_PATTERN)
@@ -532,6 +557,18 @@ if SCIENCE_INPUT_MODE == 'cube':
                 except iraf.IrafError as exc:
                     print(f"  ⚠️  imslice failed for {cube}:\n     {exc}")
         print("\n✅ All cubes sliced into:", DIR_SCIENCE)
+
+    _sliced_sci = sorted(glob.glob(os.path.join(DIR_SCIENCE, '*_slice*.fit*')))
+    _sliced_sci = [
+        f for f in _sliced_sci
+        if not os.path.basename(f).startswith((PREFIX_BIAS_CORR, PREFIX_FLAT_CORR, TRIM_OUTPUT_PREFIX))
+    ]
+    if ENABLE_TRIM and not _TRIM_RESOLVED:
+        ACTIVE_BIAS_FILES, ACTIVE_FLAT_FILES, ACTIVE_SCIENCE_FILES = _resolve_and_apply_trim(
+            RAW_BIAS_FILES, RAW_FLAT_FILES, _sliced_sci
+        )
+    else:
+        ACTIVE_SCIENCE_FILES = _sliced_sci
 
 elif SCIENCE_INPUT_MODE == 'unstacked':
     print("ℹ️  Mode = 'unstacked' — imslice step skipped.")
@@ -626,14 +663,10 @@ else:
 # ##  Cell 6 — Bias Correction: Science Frames
 
 # %%
-# Locate science frames depending on input mode (uses trimmed ACTIVE_SCIENCE_FILES when ENABLE_TRIM=True)
+# Locate science frames depending on input mode (already trimmed consistently in Cell 3/4 when ENABLE_TRIM=True)
 if SCIENCE_INPUT_MODE == 'cube':
-    science_files = sorted(glob.glob(os.path.join(DIR_SCIENCE, '*_slice*.fit*')))
+    science_files = list(ACTIVE_SCIENCE_FILES) if ACTIVE_SCIENCE_FILES else sorted(glob.glob(os.path.join(DIR_SCIENCE, '*_slice*.fit*')))
     science_files = [f for f in science_files if not os.path.basename(f).startswith((PREFIX_BIAS_CORR, PREFIX_FLAT_CORR))]
-    if ENABLE_TRIM and science_files:
-        science_files = trim_frame_list(
-            science_files, DIR_SCIENCE, TRIM_BOTTOM, TRIM_LEFT, TRIM_TOP, TRIM_RIGHT, TRIM_OUTPUT_PREFIX
-        )
 else:  # unstacked
     science_files = list(ACTIVE_SCIENCE_FILES)
 
